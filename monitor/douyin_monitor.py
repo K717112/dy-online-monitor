@@ -71,6 +71,7 @@ DEFAULT_CONFIG = {
     "use_auto_friends": True,
     "port": 18990,
     "targets": [],
+    "starred": [],
 }
 
 
@@ -652,7 +653,7 @@ def set_remark(sec_uid, remark):
             u["nickname"] = new_name
         # 事件列表里同样按名字替换（事件没有 sec_uid，只按旧显示名匹配）
         for ev in state.get("events", []):
-            if isinstance(ev, dict) and ev.get("name") == old_name:
+            if isinstance(ev, dict) and (ev.get("sec_uid") == sec_uid or ev.get("name") == old_name):
                 ev["name"] = new_name
         save_json(STATE_PATH, state)
 
@@ -669,6 +670,28 @@ def set_remark(sec_uid, remark):
     except Exception:
         pass
     return True, new_name
+
+
+def set_star(sec_uid, starred):
+    """看板设置/取消「特别关注」：存到 config.json 的 starred 列表。"""
+    sec_uid = (sec_uid or "").strip()
+    if not sec_uid:
+        return False, "缺少 sec_uid"
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        stars = [x for x in (cfg.get("starred") or []) if isinstance(x, str) and x]
+        if starred:
+            if sec_uid not in stars:
+                stars.append(sec_uid)
+        else:
+            stars = [x for x in stars if x != sec_uid]
+        cfg["starred"] = stars
+        save_json(CONFIG_PATH, cfg)
+    try:
+        save_json(DASHBOARD_PATH, build_dashboard(load_state(), cfg))
+    except Exception:
+        pass
+    return True, bool(starred)
 
 
 def append_csv_rows(rows):
@@ -992,7 +1015,7 @@ def poll_once(cfg, state, friends_cache):
         if prev and prev_online and prev_poll and now - prev_poll > 300:
             close_ts = pending or last_det or prev_poll
             events.insert(0, {"time": _bj_text(close_ts), "ts": close_ts, "name": name, "type": "offline", "last_active": 0,
-                              "duration": max(0, close_ts - since) if since else 0})
+                              "sec_uid": sec, "duration": max(0, close_ts - since) if since else 0})
             db_event(con, close_ts, sec, name, "offline", 0)
             db_session_close(con, sec, name, close_ts)
             prev_online = False
@@ -1005,7 +1028,8 @@ def poll_once(cfg, state, friends_cache):
         if pos:
             if not prev_online:
                 since = now
-                events.insert(0, {"time": now_bjt_text(), "ts": now, "name": name, "type": "online", "last_active": lat})
+                events.insert(0, {"time": now_bjt_text(), "ts": now, "name": name, "type": "online", "last_active": lat,
+                                  "sec_uid": sec})
                 db_event(con, now, sec, name, "online", lat)
                 db_session_open(con, sec, name, now)
             else:
@@ -1021,7 +1045,7 @@ def poll_once(cfg, state, friends_cache):
             if now - last_det > hold:
                 # 确认下线；下线时间回填到「最后一次命中之后第一次未命中」的采样时间
                 events.insert(0, {"time": _bj_text(pending), "ts": pending, "name": name, "type": "offline", "last_active": lat,
-                                  "duration": max(0, pending - since) if since else 0})
+                                  "sec_uid": sec, "duration": max(0, pending - since) if since else 0})
                 db_event(con, pending, sec, name, "offline", lat)
                 db_session_close(con, sec, name, pending)
                 online = False
@@ -1082,25 +1106,85 @@ def build_dashboard(state, cfg):
             return "—"
         return datetime.fromtimestamp(ts, BJT).strftime("%m-%d %H:%M:%S")
     now = int(time.time())
+    starred = {str(x) for x in (cfg.get("starred") or []) if isinstance(x, str) and x}
     out = []
     for u in users:
         lat = u.get("last_active") or 0
         age = (now - int(lat)) if lat else None
         online = bool(u.get("online"))
         since = u.get("since") or 0
+        sec = u.get("sec_uid") or ""
         out.append(
             {
                 "name": u.get("name"),
                 "nickname": u.get("nickname") or u.get("name"),
                 "remark": u.get("remark") or "",
-                "sec_uid": u.get("sec_uid"),
+                "sec_uid": sec,
+                "starred": sec in starred,
                 "online": online,
                 "since": fmt_ts(since) if since else "",
+                "since_ts": int(since) if since else 0,
                 "online_seconds": max(0, now - int(since)) if online and since else None,
                 "last_active": fmt_ts(lat) if lat else "未知",
                 "last_active_age": int(age) if age is not None else None,
             }
         )
+
+    by_sec = {u["sec_uid"]: u for u in out if u.get("sec_uid")}
+    by_name = {u.get("name"): u for u in out}
+    raw = []
+    for e in state.get("events", []) or []:
+        if not isinstance(e, dict):
+            continue
+        sec = e.get("sec_uid") or ""
+        if not sec:
+            mu = by_name.get(e.get("name"))
+            sec = (mu or {}).get("sec_uid") or ""
+        raw.append(
+            {
+                "time": e.get("time", ""),
+                "ts": e.get("ts") or 0,
+                "name": e.get("name", ""),
+                "type": e.get("type", ""),
+                "duration": e.get("duration"),
+                "sec_uid": sec,
+                "starred": sec in starred,
+                "pinned": False,
+            }
+        )
+
+    # 特别关注：最近一次上下线置顶；如果当前在线，则只置顶当前这次上线的上线时间
+    pinned = []
+    pinned_keys = set()
+    for sec in starred:
+        u = by_sec.get(sec)
+        if u and u.get("online") and u.get("since_ts"):
+            ts = u["since_ts"]
+            pinned.append(
+                {
+                    "time": _bj_text(ts),
+                    "ts": ts,
+                    "name": u.get("name") or "",
+                    "type": "online",
+                    "duration": 0,
+                    "sec_uid": sec,
+                    "starred": True,
+                    "pinned": True,
+                }
+            )
+            pinned_keys.add((sec, ts, "online"))
+        else:
+            cand = next((x for x in raw if x.get("sec_uid") == sec), None)
+            if cand is not None:
+                c = dict(cand)
+                c["starred"] = True
+                c["pinned"] = True
+                pinned.append(c)
+                pinned_keys.add((c.get("sec_uid"), c.get("ts"), c.get("type")))
+    pinned.sort(key=lambda x: x.get("ts") or 0, reverse=True)
+    normal = [x for x in raw if (x.get("sec_uid"), x.get("ts"), x.get("type")) not in pinned_keys]
+    events_out = (pinned + normal)[:60]
+
     return {
         "updated_at": now_bjt_text(),
         "last_poll_text": state.get("last_poll_text", ""),
@@ -1108,7 +1192,7 @@ def build_dashboard(state, cfg):
         "online_count": sum(1 for u in users if u.get("online")),
         "total": len(users),
         "users": out,
-        "events": state.get("events", [])[:60],
+        "events": events_out,
         "source": "api",
     }
 
@@ -1147,6 +1231,17 @@ DASHBOARD_HTML = r"""<!doctype html>
   .tag{display:inline-block;padding:0 6px;border-radius:4px;margin-right:6px}
   .tag.on{background:#173827;color:#3ddc84}
   .tag.off{background:#2a1e22;color:#ff9aa8}
+  .starbtn{background:none;border:none;color:#5c6478;cursor:pointer;font-size:15px;line-height:1;padding:0 3px 0 0;vertical-align:middle}
+  .starbtn:hover{color:#ffd479}
+  .starbtn.on{color:#ffd479;text-shadow:0 0 7px rgba(255,212,121,.6)}
+  tr.starred td{background:rgba(255,212,121,.05)}
+  .ev{padding:3px 0}
+  .ev .nm{color:#dfe6f5}
+  .ev.pinned{background:linear-gradient(90deg,rgba(255,212,121,.16),rgba(255,212,121,.03));
+             border:1px solid rgba(255,212,121,.38);border-left:3px solid #ffd479;border-radius:7px;
+             padding:6px 10px;margin:5px 0;color:#f4e6c3;font-size:13px}
+  .ev.pinned .nm{color:#ffd479;font-weight:600}
+  .tag.star{background:#4a3a12;color:#ffd479}
 </style></head><body><div class="wrap">
   <h1>抖音在线监控</h1>
   <div class="sub" id="sub">加载中…</div>
@@ -1203,15 +1298,43 @@ document.addEventListener('input', ev => {
     drafts[el.dataset.sec] = el.value;
   }
 });
+async function toggleStar(btn){
+  const sec = btn.dataset.sec;
+  const want = btn.dataset.starred !== '1';
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/star', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({sec_uid: sec, starred: want})
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) { alert(j.error || ('操作失败 HTTP ' + r.status)); }
+    else { await tick(); }
+  } catch (e) { alert('操作失败：' + e); }
+  btn.disabled = false;
+}
+function bjtDateStr(offsetDays){
+  const ms = Date.now() + (new Date().getTimezoneOffset() + 480) * 60000 - (offsetDays || 0) * 86400000;
+  const d = new Date(ms);
+  return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
+}
 function fmtEventTime(e){
   if (!e.ts) return e.time || '';
   const age = Math.max(0, Math.floor(Date.now() / 1000 - e.ts));
-  if (age < 60) return '刚刚';
+  if (age >= 86400) return (e.time || '').slice(0, 16);   // 超过一天：YYYY-MM-DD HH:MM
+  const dateStr = (e.time || '').slice(0, 10);
+  const hm = (e.time || '').slice(11, 16);
+  const dayLabel = (dateStr === bjtDateStr(0)) ? '今天' : ((dateStr === bjtDateStr(1)) ? '昨天' : dateStr);
   const m = Math.floor(age / 60);
-  if (m < 60) return m + ' 分钟之前';
-  const h = Math.floor(m / 60);
-  if (h < 24) return h + ' 小时之前';
-  return e.time || '';   // 超过一天：年月日 + 时间
+  let rel;
+  if (m < 1) rel = '不到 1 分钟之前';
+  else if (m < 60) rel = m + ' 分钟之前';
+  else {
+    const h = Math.floor(m / 60), mm = m % 60;
+    rel = h + ' 小时' + (mm ? ' ' + mm + ' 分钟' : '') + '之前';
+  }
+  return rel + '（' + dayLabel + ' ' + hm + '）';
 }
 function fmtSession(dur){
   dur = Math.max(0, Math.round(dur || 0));
@@ -1245,8 +1368,9 @@ async function tick(){
           : '—';
         const age = (u.last_active_age != null) ? '（' + esc(fmtAge(u.last_active_age)) + '）' : '';
         const rval = (drafts[u.sec_uid] !== undefined) ? drafts[u.sec_uid] : (u.remark || '');
-        return `<tr>
-          <td>${esc(u.nickname || u.name || '')}</td>
+        const starred = !!u.starred;
+        return `<tr class="${starred ? 'starred' : ''}">
+          <td><button class="starbtn ${starred ? 'on' : ''}" data-sec="${sec}" data-starred="${starred ? '1' : '0'}" onclick="toggleStar(this)" title="${starred ? '取消特别关注' : '特别关注'}">${starred ? '★' : '☆'}</button>${esc(u.nickname || u.name || '')}</td>
           <td class="rmcell"><input class="rmin" data-sec="${sec}" value="${esc(rval)}" placeholder="备注" maxlength="40"><button class="rmbtn" data-sec="${sec}" onclick="saveRemark(this)">保存</button></td>
           <td>${status}</td>
           <td>${dur}</td>
@@ -1257,7 +1381,8 @@ async function tick(){
     document.getElementById('events').innerHTML = (d.events || []).map(e => {
       const label = e.type === 'online' ? '上线' : '下线';
       const durTxt = (e.type !== 'online' && e.duration != null) ? ' · ' + fmtSession(e.duration) : '';
-      return `<div class="ev"><span class="tag ${e.type === 'online' ? 'on' : 'off'}">${label}</span>${esc(fmtEventTime(e))} ${esc(e.name)}${esc(durTxt)}</div>`;
+      const star = e.pinned ? '<span class="tag star">★ 特别关注</span>' : '';
+      return `<div class="ev${e.pinned ? ' pinned' : ''}">${star}<span class="tag ${e.type === 'online' ? 'on' : 'off'}">${label}</span><span class="nm">${esc(e.name)}</span> · ${esc(fmtEventTime(e))}${esc(durTxt)}</div>`;
     }).join('') || '<div class="ev">暂无</div>';
     document.getElementById('sub').textContent = '自动刷新 · 更新于 ' + d.updated_at;
   } catch (e) { document.getElementById('err').textContent = '看板服务未连接'; }
@@ -1318,7 +1443,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        if path == "/api/remark":
+        if path in ("/api/remark", "/api/star"):
             if not self._authorized():
                 self._send(401, '{"ok":false,"error":"unauthorized"}', "application/json; charset=utf-8")
                 return
@@ -1329,9 +1454,14 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 self._send(400, '{"ok":false,"error":"invalid json"}', "application/json; charset=utf-8")
                 return
-            ok, msg = set_remark(data.get("sec_uid"), data.get("remark"))
+            if path == "/api/remark":
+                ok, msg = set_remark(data.get("sec_uid"), data.get("remark"))
+                key, val = "name", msg
+            else:
+                ok, msg = set_star(data.get("sec_uid"), bool(data.get("starred")))
+                key, val = "starred", bool(data.get("starred"))
             if ok:
-                body = json.dumps({"ok": True, "name": msg}, ensure_ascii=False)
+                body = json.dumps({"ok": True, key: val}, ensure_ascii=False)
                 self._send(200, body, "application/json; charset=utf-8")
             else:
                 body = json.dumps({"ok": False, "error": msg}, ensure_ascii=False)
@@ -1573,7 +1703,8 @@ def cmd_rebuild(args):
         }
     state["users"] = users
     state["events"] = [
-        {"time": _bj_text(ts), "ts": ts, "name": name, "type": kind, "last_active": int(lat or 0), "duration": int(dur or 0)}
+        {"time": _bj_text(ts), "ts": ts, "name": name, "type": kind, "last_active": int(lat or 0),
+         "sec_uid": sec, "duration": int(dur or 0)}
         for ts, sec, name, kind, lat, dur in sorted(all_events, key=lambda x: x[0], reverse=True)[:500]
     ]
     state["online_window_seconds"] = 60
