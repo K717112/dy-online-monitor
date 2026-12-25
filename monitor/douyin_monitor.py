@@ -7,7 +7,8 @@
   1. 用登录态 Cookie（sessionid）调用
      POST https://www.douyin.com/aweme/v1/web/im/user/active/status/?aid=6383
      body: source=heartbeat&sec_user_ids=[...]
-     返回每个 sec_uid 的 last_active_time；距今 <= 300 秒判「在线」（最近活跃）。
+     返回每个 sec_uid 的 last_active_time；
+     60 秒内命中 + online_hold_seconds（默认 200s）容忍 + 下线时间回填。
   2. 好友列表默认从你抓取的一次 spotlight/relation 请求模板里重放得到（含签名参数）。
      也可以不用模板，直接在 config.json 的 targets 里填 {name, sec_uid}。
 
@@ -65,7 +66,7 @@ DEFAULT_CONFIG = {
     "dashboard_password": "",
     "interval_seconds": 60,
     "online_window_seconds": 60,
-    "online_hold_seconds": 300,
+    "online_hold_seconds": 200,
     "friends_refresh_minutes": 30,
     "use_auto_friends": True,
     "port": 18990,
@@ -854,7 +855,7 @@ def db_backfill_from_csv(con, hold=None):
             n += 1
     if n:
         if hold is None:
-            hold = int(load_config().get("online_hold_seconds", 300))
+            hold = int(load_config().get("online_hold_seconds", 200))
         rebuild_history(con, hold)
         print(f"[db] 从 CSV 回填 {n} 条采样记录，并按新规则重建 sessions")
 
@@ -885,7 +886,7 @@ def poll_once(cfg, state, friends_cache):
     active = fetch_active([t["sec_uid"] for t in targets])
     now = int(time.time())
     window = int(cfg.get("online_window_seconds", 60))   # Rule 1：命中窗口
-    hold = int(cfg.get("online_hold_seconds", 300))      # Rule 2/3：命中后仍算在线的容忍时长
+    hold = int(cfg.get("online_hold_seconds", 200))      # Rule 2/3：命中后仍算在线的容忍时长
     users = state["users"]
     events = state["events"]
     rows = []
@@ -1345,7 +1346,7 @@ def cmd_run(args):
 def cmd_rebuild(args):
     """按当前规则从 observations 重建 sessions/events，并同步 state.json。"""
     cfg = load_config()
-    hold = int(cfg.get("online_hold_seconds", 300))
+    hold = int(cfg.get("online_hold_seconds", 200))
     con = db_connect()
     finals, all_events = rebuild_history(con, hold)
 
@@ -1388,7 +1389,7 @@ def cmd_stats(args):
     print(f"采样记录: {obs[0]} 条"
           + (f"（{_bj_text(obs[1])} ~ {_bj_text(obs[2])}）" if obs[0] else ""))
     print(f"在线时段: {sess[0]} 段，其中进行中 {int(sess[1] or 0)} 段"
-          f"（命中窗口 {load_config().get('online_window_seconds', 60)}s / 容忍 {load_config().get('online_hold_seconds', 300)}s）")
+          f"（命中窗口 {load_config().get('online_window_seconds', 60)}s / 容忍 {load_config().get('online_hold_seconds', 200)}s）")
     rows = con.execute(
         "SELECT name, start_bj, end_bj, duration_sec, ongoing FROM sessions ORDER BY start_ts DESC LIMIT ?",
         (args.limit,),

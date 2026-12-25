@@ -52,7 +52,7 @@ python douyin_monitor.py run
   "dashboard_password": "",
   "interval_seconds": 60,
   "online_window_seconds": 60,
-  "online_hold_seconds": 300,
+  "online_hold_seconds": 200,
   "friends_refresh_minutes": 30,
   "use_auto_friends": true,
   "port": 18990,
@@ -66,7 +66,7 @@ python douyin_monitor.py run
 | `dashboard_password` | 看板登录密码；改完要重启进程生效 |
 | `interval_seconds` | 采样间隔（秒），建议 ≥ 60 |
 | `online_window_seconds` | 「命中」窗口：`last_active_time` 距今多少秒内算本轮命中（默认 60） |
-| `online_hold_seconds` | 「容忍」：最后一次命中后多少秒内仍算在线（默认 300，防接口 4~5 分钟刷新一次造成的假闪断） |
+| `online_hold_seconds` | 「容忍」：最后一次命中后多少秒内仍算在线（默认 200，防接口 4~5 分钟刷新一次造成的假闪断） |
 | `friends_refresh_minutes` | 自动好友列表多久重拉一次（默认 30 分钟） |
 | `use_auto_friends` | 是否自动用互关好友列表；设 `false` 则只用 `targets` |
 | `port` | 看板端口，被占用会自动试 +1 到 +9 |
@@ -104,7 +104,7 @@ python douyin_monitor.py run
 | 规则 | 条件 | 结果 |
 |---|---|---|
 | 1. 命中 | 本次采样时 `last_active_time` 距今 ≤ `online_window_seconds`（默认 60s） | 本轮记为「命中」；若上一轮是离线，则**上线时间 = 本次采样时间** |
-| 2. 容忍 | 距最后一次命中 ≤ `online_hold_seconds`（默认 300s） | 即使这轮没命中，**仍算在线**（允许接口短暂没数据） |
+| 2. 容忍 | 距最后一次命中 ≤ `online_hold_seconds`（默认 200s） | 即使这轮没命中，**仍算在线**（允许接口短暂没数据） |
 | 3. 确认下线 | 距最后一次命中 > `online_hold_seconds` | 判离线；**下线时间回填**到最后一次命中之后**第一次未命中**的那次采样时间 |
 
 例：12:00 命中 → 12:01/12:02/12:03/12:04 未命中 → 12:05 未命中且已超过容忍 → 判离线，下线时间记 **12:01**（不是 12:05）。
@@ -112,8 +112,7 @@ python douyin_monitor.py run
 
 - `observations.online` 记录的是**本轮是否命中**（规则 1）；`sessions` 才是按上面规则算出的时段。
 - 监控停过超过 5 分钟：未结束的时段按「最后一次未命中时间 → 最后一次命中时间 → 上次采样时间」的顺序取最可靠的时间收尾，恢复后重新判定，不把停机时间算成在线。
-- **为什么默认是 300s 而不是 180s**：1h44m 连续在线实测里，「最后一次命中到下一次命中之间的最后一次未命中采样」最晚在 +184 秒出现；180s 只差几秒就会误判（实测 11 次假离线）。300s 覆盖 4 分钟刷新之外还能容忍一次采样延迟/网络抖动；想更灵敏可以改 240（实测也够），180 会重新出现闪断。
-  在 `config.json` 改 `online_hold_seconds` 即可。
+- **为什么默认是 200s**：1h44m 连续在线实测里，「最后一次命中到下一次命中之间的最后一次未命中采样」最晚在 +184 秒出现；180s 只差几秒就会误判（实测 11 次假离线）。200s 刚好越过这个下限，误判离线的概率低，也不会让「其实已经离线但仍显示在线」的时间拖太长（约多等 1 个采样周期）。300s 更保守，但离线和显示都会再多等约 100s。要调就在 `config.json` 改 `online_hold_seconds`。
 
 ## 数据存储
 
