@@ -605,8 +605,6 @@ def set_remark(sec_uid, remark):
     if not sec_uid:
         return False, "缺少 sec_uid"
 
-    cfg = load_config()
-    auto = cfg.get("use_auto_friends", True)
     friends = load_json(FRIENDS_PATH, [])
     nick = ""
     for f in friends:
@@ -614,28 +612,31 @@ def set_remark(sec_uid, remark):
             nick = f.get("nickname") or ""
             break
 
-    out = []
-    replaced = False
-    for t in cfg.get("targets") or []:
-        if not isinstance(t, dict):
-            continue
-        tsec = t.get("sec_uid") or t.get("sec_user_id")
-        if tsec == sec_uid:
-            if replaced:
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        auto = cfg.get("use_auto_friends", True)
+        out = []
+        replaced = False
+        for t in cfg.get("targets") or []:
+            if not isinstance(t, dict):
                 continue
-            replaced = True
-            if remark:
-                out.append({"name": remark, "sec_uid": sec_uid})
-            elif auto and nick:
-                pass  # 清空备注：丢掉 override，自动列表会显示回昵称
+            tsec = t.get("sec_uid") or t.get("sec_user_id")
+            if tsec == sec_uid:
+                if replaced:
+                    continue
+                replaced = True
+                if remark:
+                    out.append({"name": remark, "sec_uid": sec_uid})
+                elif auto and nick:
+                    pass  # 清空备注：丢掉 override，自动列表会显示回昵称
+                else:
+                    out.append({"name": nick or t.get("name") or sec_uid[:10], "sec_uid": sec_uid})
             else:
-                out.append({"name": nick or t.get("name") or sec_uid[:10], "sec_uid": sec_uid})
-        else:
-            out.append(t)
-    if remark and not replaced:
-        out.append({"name": remark, "sec_uid": sec_uid})
-    cfg["targets"] = out
-    save_json(CONFIG_PATH, cfg)
+                out.append(t)
+        if remark and not replaced:
+            out.append({"name": remark, "sec_uid": sec_uid})
+        cfg["targets"] = out
+        save_json(CONFIG_PATH, cfg)
 
     new_name = remark or nick or sec_uid[:10]
 
@@ -1176,22 +1177,30 @@ function fmtAge(sec){
   if (sec < 60) return '刚刚';
   return fmtDur(sec) + '前';
 }
+const drafts = {};   // sec_uid -> 输入框里未保存的备注草稿
 async function saveRemark(btn){
   const cell = btn.closest('.rmcell');
   const inp = cell.querySelector('input');
+  const sec = btn.dataset.sec;
   btn.disabled = true;
   try {
     const r = await fetch('/api/remark', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({sec_uid: btn.dataset.sec, remark: inp.value.trim()})
+      body: JSON.stringify({sec_uid: sec, remark: inp.value.trim()})
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.ok) { alert(j.error || ('保存失败 HTTP ' + r.status)); }
-    else { await tick(); }
+    else { delete drafts[sec]; await tick(); }
   } catch (e) { alert('保存失败：' + e); }
   btn.disabled = false;
 }
+document.addEventListener('input', ev => {
+  const el = ev.target;
+  if (el && el.classList && el.classList.contains('rmin')) {
+    drafts[el.dataset.sec] = el.value;
+  }
+});
 async function tick(){
   try {
     const r = await fetch('/api/state', {cache:'no-store'});
@@ -1215,9 +1224,10 @@ async function tick(){
           ? '<span class="dur">' + esc(fmtDur(u.online_seconds)) + '</span>'
           : '—';
         const age = (u.last_active_age != null) ? '（' + esc(fmtAge(u.last_active_age)) + '）' : '';
+        const rval = (drafts[u.sec_uid] !== undefined) ? drafts[u.sec_uid] : (u.remark || '');
         return `<tr>
           <td>${esc(u.nickname || u.name || '')}</td>
-          <td class="rmcell"><input class="rmin" value="${esc(u.remark || '')}" placeholder="备注" maxlength="40"><button class="rmbtn" data-sec="${sec}" onclick="saveRemark(this)">保存</button></td>
+          <td class="rmcell"><input class="rmin" data-sec="${sec}" value="${esc(rval)}" placeholder="备注" maxlength="40"><button class="rmbtn" data-sec="${sec}" onclick="saveRemark(this)">保存</button></td>
           <td>${status}</td>
           <td>${dur}</td>
           <td>${esc(u.since || '—')}</td>
@@ -1236,6 +1246,7 @@ tick(); setInterval(tick, 15000);
 
 DASH_PASSWORD = ""
 DASH_TOKEN = ""
+_CONFIG_LOCK = threading.Lock()
 
 
 class DashboardHandler(http.server.BaseHTTPRequestHandler):
@@ -1479,6 +1490,8 @@ def cmd_run(args):
     try:
         while True:
             try:
+                cfg = load_config()          # 看板改了 config.json（备注/targets 等）下一轮直接生效
+                interval = max(30, int(cfg.get("interval_seconds", 60)))
                 users = poll_once(cfg, state, friends)
                 save_json(STATE_PATH, state)
                 save_json(DASHBOARD_PATH, build_dashboard(state, cfg))
