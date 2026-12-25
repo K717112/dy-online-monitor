@@ -1,0 +1,10 @@
+{
+  "host": "127.0.0.1",
+  "dashboard_password": "",
+  "interval_seconds": 60,
+  "online_window_seconds": 60,
+  "friends_refresh_minutes": 30,
+  "use_auto_friends": true,
+  "port": 18990,
+  "targets": []
+}

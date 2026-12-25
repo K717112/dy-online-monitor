@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+抖音好友在线状态监控（Windows 本地版 / 不需要常驻浏览器）
+
+原理（来自 abduallahkhan981-ai/douyin-online-loon 和 xxvcc/douyin-presence-monitor）：
+  1. 用登录态 Cookie（sessionid）调用
+     POST https://www.douyin.com/aweme/v1/web/im/user/active/status/?aid=6383
+     body: source=heartbeat&sec_user_ids=[...]
+     返回每个 sec_uid 的 last_active_time；距今 <= 300 秒判「在线」（最近活跃）。
+  2. 好友列表默认从你抓取的一次 spotlight/relation 请求模板里重放得到（含签名参数）。
+     也可以不用模板，直接在 config.json 的 targets 里填 {name, sec_uid}。
+
+只依赖 Python 标准库（3.11+）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import getpass
+import hmac
+import http.server
+import json
+import os
+import re
+import secrets
+import shlex
+import sqlite3
+import socket
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib import error, parse, request
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+CAPTURES = ROOT / "captures"
+CONFIG_PATH = ROOT / "config.json"
+
+DATA.mkdir(exist_ok=True)
+CAPTURES.mkdir(exist_ok=True)
+
+TEMPLATES_PATH = DATA / "templates.json"
+SESSIONID_PATH = DATA / "sessionid.txt"
+FRIENDS_PATH = DATA / "friends.json"
+STATE_PATH = DATA / "state.json"
+CSV_PATH = DATA / "DouyinOnline.csv"
+DB_PATH = DATA / "monitor.db"
+DASHBOARD_PATH = DATA / "dashboard.json"
+
+BJT = timezone(timedelta(hours=8))
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+ACTIVE_API = "https://www.douyin.com/aweme/v1/web/im/user/active/status/?aid=6383"
+FRIEND_API = "https://www.douyin.com/aweme/v1/web/im/spotlight/relation/?aid=6383&count=100"
+SELF_API = "https://www.douyin.com/aweme/v1/web/user/profile/self/?aid=6383"
+
+DEFAULT_CONFIG = {
+    "host": "127.0.0.1",
+    "dashboard_password": "",
+    "interval_seconds": 60,
+    "online_window_seconds": 60,
+    "friends_refresh_minutes": 30,
+    "use_auto_friends": True,
+    "port": 18990,
+    "targets": [],
+}
+
+
+# --------------------------------------------------------------------------- #
+# 基础工具
+# --------------------------------------------------------------------------- #
+def eprint(*args):
+    print(*args, file=sys.stderr)
+
+
+def now_bjt_text():
+    return datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return default
+    except Exception:
+        return default
+
+
+def save_json(path: Path, obj):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def get_header(headers: dict, name: str):
+    for k, v in (headers or {}).items():
+        if k.lower() == name.lower():
+            return v
+    return None
+
+
+def set_header(headers: dict, name: str, value: str):
+    for k in list(headers or {}):
+        if k.lower() == name.lower():
+            del headers[k]
+    headers[name] = value
+
+
+def mask(s: str) -> str:
+    s = str(s or "")
+    if len(s) <= 8:
+        return "***"
+    return s[:4] + "***" + s[-4:]
+
+
+def http_request(url, *, method="GET", headers=None, data=None, timeout=15):
+    """返回 (status, body_text)。网络错误抛 RuntimeError。"""
+    hdrs = dict(headers or {})
+    hdrs.setdefault("User-Agent", UA)
+    hdrs.pop("Content-Length", None)  # 交给 urllib 重新算
+    req = request.Request(url, data=data, headers=hdrs, method=method.upper())
+    try:
+        with request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                raise RuntimeError("响应超过 8MB，已放弃")
+            return resp.status, raw.decode("utf-8", errors="replace")
+    except error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:1000]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code}: {body[:300]}") from None
+    except Exception as exc:
+        raise RuntimeError(f"网络错误: {exc}") from None
+
+
+def http_json(url, **kwargs):
+    status, text = http_request(url, **kwargs)
+    try:
+        return status, json.loads(text)
+    except Exception:
+        raise RuntimeError(f"响应不是 JSON (HTTP {status}): {text[:200]}") from None
+
+
+# --------------------------------------------------------------------------- #
+# cURL 抓包解析（Edge DevTools → 网络 → 右键 → Copy → Copy as cURL (bash)）
+# --------------------------------------------------------------------------- #
+def _decode_ansi_c(token: str) -> str:
+    """处理 Edge 生成的 $'...' 片段。"""
+    if token.startswith("$") and len(token) >= 2:
+        token = token[1:]
+        try:
+            return bytes(token, "utf-8").decode("unicode_escape")
+        except Exception:
+            return token
+    return token
+
+
+def _set_header_ci(headers: dict, k: str, v: str):
+    """大小写不敏感地写 header；Cookie 做合并（保留已有键、补充新键）。"""
+    k = k.strip()
+    v = v.strip()
+    existing_key = None
+    for key in list(headers):
+        if key.lower() == k.lower():
+            existing_key = key
+            break
+    if existing_key is None:
+        headers[k] = v
+        return
+
+    old = headers.pop(existing_key)
+    if k.lower() == "cookie":
+        pairs = {}
+        for part in (old + ";" + v).split(";"):
+            part = part.strip()
+            if "=" in part:
+                ck, cv = part.split("=", 1)
+                pairs.setdefault(ck.strip(), cv.strip())
+        headers["Cookie"] = "; ".join(f"{ck}={cv}" for ck, cv in pairs.items())
+    else:
+        headers[k] = v
+
+
+def parse_curl(text: str) -> dict:
+    text = text.strip()
+    text = re.sub(r"\\\r?\n", " ", text)  # bash 续行
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError as exc:
+        raise RuntimeError(f"cURL 解析失败: {exc}") from None
+
+    tokens = [_decode_ansi_c(t) for t in tokens]
+    if tokens and tokens[0].lower().endswith("curl"):
+        tokens = tokens[1:]
+
+    url = None
+    method = None
+    headers = {}
+    body = None
+
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+
+        if t in ("-H", "--header") and nxt is not None:
+            if ":" in nxt:
+                k, v = nxt.split(":", 1)
+                _set_header_ci(headers, k, v)
+            i += 2
+            continue
+        if t in ("-b", "--cookie") and nxt is not None:
+            _set_header_ci(headers, "Cookie", nxt)
+            i += 2
+            continue
+        if t in ("-A", "--user-agent") and nxt is not None:
+            headers["User-Agent"] = nxt
+            i += 2
+            continue
+        if t in ("-X", "--request") and nxt is not None:
+            method = nxt.upper()
+            i += 2
+            continue
+        if t in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode") and nxt is not None:
+            body = nxt
+            if method is None:
+                method = "POST"
+            i += 2
+            continue
+        if t in ("--url",) and nxt is not None:
+            url = nxt
+            i += 2
+            continue
+        if t.startswith("http://") or t.startswith("https://"):
+            url = t
+            i += 1
+            continue
+        i += 1
+
+    if not url:
+        raise RuntimeError("没有从 cURL 里找到 URL")
+
+    return {
+        "url": url,
+        "method": method or "GET",
+        "headers": headers,
+        "body": body,
+    }
+
+
+def classify_url(url: str):
+    if "im/user/active/status" in url:
+        return "active"
+    if "spotlight/relation" in url:
+        return "friend"
+    if "im/user/info" in url:
+        return "user_info"
+    return None
+
+
+def extract_sessionid(cookie_header: str):
+    if not cookie_header:
+        return None
+    m = re.search(r"(?:^|;\s*)sessionid=([0-9a-fA-F]{32})(?:;|$)", cookie_header)
+    return m.group(1) if m else None
+
+
+# --------------------------------------------------------------------------- #
+# 配置 / 模板 / 会话
+# --------------------------------------------------------------------------- #
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    data = load_json(CONFIG_PATH, None)
+    if isinstance(data, dict):
+        cfg.update(data)
+    if not isinstance(cfg.get("targets"), list):
+        cfg["targets"] = []
+    return cfg
+
+
+def load_templates():
+    data = load_json(TEMPLATES_PATH, {})
+    return data if isinstance(data, dict) else {}
+
+
+def get_sessionid():
+    if SESSIONID_PATH.exists():
+        val = SESSIONID_PATH.read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[0-9a-fA-F]{32}", val):
+            return val
+    # 退回模板 Cookie
+    for key in ("active", "friend", "user_info"):
+        tpl = load_templates().get(key)
+        if not tpl:
+            continue
+        sid = extract_sessionid(get_header(tpl.get("headers", {}), "Cookie") or "")
+        if sid:
+            return sid
+    return None
+
+
+def require_sessionid():
+    sid = get_sessionid()
+    if not sid:
+        raise RuntimeError(
+            "没有登录凭证：先运行 `python douyin_monitor.py set-session`，"
+            "或抓一份带 Cookie 的 cURL 存到 captures/ 后运行 parse-curl"
+        )
+    return sid
+
+
+def cookie_header():
+    return "sessionid=" + require_sessionid()
+
+
+def cmd_set_session(_args):
+    v = getpass.getpass("粘贴 sessionid（不回显，32 位十六进制）: ").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", v):
+        eprint("格式不对：sessionid 应该是 32 位十六进制")
+        return 1
+    SESSIONID_PATH.write_text(v, encoding="utf-8")
+    print(f"已保存到 {SESSIONID_PATH}（{mask(v)}）")
+    return 0
+
+
+def cmd_parse_curl(args):
+    src = Path(args.file)
+    if not src.exists():
+        eprint(f"文件不存在: {src}")
+        return 1
+    tpl = parse_curl(src.read_text(encoding="utf-8", errors="replace"))
+    key = classify_url(tpl["url"])
+    if not key:
+        eprint("URL 不属于已知接口（需要 spotlight/relation、im/user/info 或 im/user/active/status）")
+        eprint("URL 是: " + tpl["url"][:200])
+        return 1
+
+    templates = load_templates()
+    templates[key] = {
+        "url": tpl["url"],
+        "method": tpl["method"],
+        "headers": tpl["headers"],
+        "body": tpl["body"],
+        "captured_at": now_bjt_text(),
+    }
+    save_json(TEMPLATES_PATH, templates)
+
+    cookie = get_header(tpl["headers"], "Cookie") or ""
+    sid = extract_sessionid(cookie)
+    if sid:
+        SESSIONID_PATH.write_text(sid, encoding="utf-8")
+        print(f"检测到 sessionid: {mask(sid)} → 已保存")
+    else:
+        print("注意：这份请求的 Cookie 里没有找到 sessionid（可能是 HttpOnly 或没带），稍后用 set-session 手动补")
+
+    print(f"已保存模板 [{key}] {tpl['method']} {tpl['url'][:140]}…")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# 好友列表
+# --------------------------------------------------------------------------- #
+def _pick_avatar(item):
+    for k in ("avatar_thumb", "avatar", "avatar_medium", "avatar_larger"):
+        v = item.get(k)
+        if isinstance(v, dict):
+            lst = v.get("url_list") or []
+            if lst:
+                return lst[0]
+        if isinstance(v, str):
+            return v
+    return ""
+
+
+def extract_friend_items(obj):
+    if isinstance(obj, list):
+        return obj
+    if not isinstance(obj, dict):
+        return []
+    for key in ("followings", "data", "list", "users", "friends", "followers"):
+        v = obj.get(key)
+        if isinstance(v, list):
+            return v
+        if isinstance(v, dict):
+            for k2 in ("followings", "list", "users", "data", "friends"):
+                if isinstance(v.get(k2), list):
+                    return v[k2]
+    return []
+
+
+def normalize_friends(items):
+    out = []
+    seen = set()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        sec = it.get("sec_uid") or it.get("sec_user_id")
+        if not sec or sec in seen:
+            continue
+        seen.add(sec)
+        out.append(
+            {
+                "sec_uid": sec,
+                "nickname": it.get("nickname") or it.get("nick_name") or sec[:10],
+                "avatar": _pick_avatar(it),
+                "social_relation_type": int(it.get("social_relation_type") or 0),
+                "follow_status": int(it.get("follow_status") or 0),
+                "follower_status": int(it.get("follower_status") or 0),
+            }
+        )
+    return out
+
+
+def _fetch_friend_list_direct():
+    """只用 sessionid 直接调 spotlight/relation（2026-12 实测无需签名参数）。"""
+    headers = {
+        "User-Agent": UA,
+        "Referer": "https://www.douyin.com/",
+        "Accept": "*/*",
+        "Cookie": cookie_header(),
+    }
+    _, j = http_json(FRIEND_API, headers=headers)
+    return normalize_friends(extract_friend_items(j))
+
+
+def fetch_friend_list():
+    """直接接口优先；失败再退回抓包模板。返回互关(优先)好友列表。"""
+    items = []
+    direct_err = None
+    try:
+        items = _fetch_friend_list_direct()
+    except Exception as exc:
+        direct_err = exc
+
+    if not items:
+        templates = load_templates()
+        tpl = templates.get("friend") or templates.get("user_info")
+        if tpl:
+            url = re.sub(r"([?&]count=)\d+", r"\g<1>100", tpl["url"])
+            headers = dict(tpl.get("headers") or {})
+            headers.pop("Content-Length", None)
+            if not get_header(headers, "Cookie"):
+                set_header(headers, "Cookie", cookie_header())
+            body = tpl.get("body")
+            data = body.encode("utf-8") if body else None
+            _, j = http_json(url, method=tpl.get("method") or "GET", headers=headers, data=data)
+            items = normalize_friends(extract_friend_items(j))
+
+    if not items:
+        msg = f"（直接接口错误: {direct_err}）" if direct_err else ""
+        raise RuntimeError("好友接口没有返回列表，可能需要重新抓模板或重新登录 " + msg)
+
+    all_items = list(items)
+    save_json(DATA / "friends_all.json", all_items)
+
+    mutual = [x for x in items if x["social_relation_type"] > 0]
+    if not mutual:
+        mutual = [x for x in items if x["follow_status"] == 1 and x["follower_status"] == 1]
+    if not mutual:
+        mutual = items  # 识别不出互关就用全部，但给出提示
+        eprint("提示：无法确认哪些是互关，先使用返回的全部好友")
+    return mutual
+
+
+def cmd_friends(_args):
+    friends = fetch_friend_list()
+    save_json(FRIENDS_PATH, friends)
+    print(f"已保存 {len(friends)} 个好友 → {FRIENDS_PATH}")
+    for f in friends[:30]:
+        print(f"  {f['nickname']}  {f['sec_uid']}")
+    if len(friends) > 30:
+        print(f"  … 其余 {len(friends) - 30} 个见文件")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# 在线状态
+# --------------------------------------------------------------------------- #
+def fetch_active(sec_uids, chunk_size=20):
+    """返回 {sec_uid: last_active_time(秒, 可能是 0)}"""
+    result = {}
+    sid = require_sessionid()
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded; utf-8",
+        "Accept": "*/*",
+        "Referer": "https://www.douyin.com/",
+        "User-Agent": UA,
+        "Cookie": "sessionid=" + sid,
+    }
+    for i in range(0, len(sec_uids), chunk_size):
+        chunk = sec_uids[i : i + chunk_size]
+        body = parse.urlencode(
+            {"sec_user_ids": json.dumps(chunk, separators=(",", ":")), "source": "heartbeat"}
+        ).encode("utf-8")
+        _, j = http_json(ACTIVE_API, method="POST", headers=headers, data=body)
+        if isinstance(j, dict) and j.get("status_code") not in (0, None):
+            msg = j.get("status_msg") or ""
+            hint = "（登录态失效：重新登录抖音并重抓/重新填 sessionid）" if j.get("status_code") == 8 else ""
+            raise RuntimeError(f"接口返回 status_code={j.get('status_code')} {msg}{hint}")
+        data = (j or {}).get("data") or []
+        if not isinstance(data, list):
+            continue
+        for d in data:
+            if not isinstance(d, dict):
+                continue
+            sid2 = d.get("sec_user_id") or d.get("sec_uid")
+            lat = d.get("last_active_time")
+            if sid2:
+                try:
+                    result[sid2] = int(lat) if lat is not None else 0
+                except (TypeError, ValueError):
+                    result[sid2] = 0
+    return result
+
+
+def cmd_probe(_args):
+    sid = require_sessionid()
+    headers = {
+        "User-Agent": UA,
+        "Referer": "https://www.douyin.com/",
+        "Cookie": "sessionid=" + sid,
+        "Accept": "*/*",
+    }
+    _, j = http_json(SELF_API, headers=headers)
+    code = j.get("status_code") if isinstance(j, dict) else None
+    user = None
+    if isinstance(j, dict):
+        user = j.get("user")
+        if user is None and isinstance(j.get("data"), dict):
+            user = j["data"].get("user")
+    if code in (0, None) and isinstance(user, dict) and user.get("nickname"):
+        print(f"登录有效：{user.get('nickname')}  uid={user.get('uid')}")
+        return 0
+    msg = j.get("status_msg") if isinstance(j, dict) else ""
+    eprint(f"登录校验失败：status_code={code} {msg}")
+    return 1
+
+
+# --------------------------------------------------------------------------- #
+# 目标列表 / 状态 / 轮询
+# --------------------------------------------------------------------------- #
+def build_targets(cfg, friends):
+    """合并 config.json 里的手动目标（name 覆盖昵称 = 备注）与自动好友列表。"""
+    targets = {}
+    if cfg.get("use_auto_friends", True):
+        for f in friends:
+            targets[f["sec_uid"]] = {"name": f.get("nickname") or f["sec_uid"][:10], "sec_uid": f["sec_uid"]}
+    for t in cfg.get("targets") or []:
+        if not isinstance(t, dict):
+            continue
+        sec = t.get("sec_uid") or t.get("sec_user_id")
+        if not sec:
+            continue
+        targets[sec] = {"name": t.get("name") or targets.get(sec, {}).get("name") or sec[:10], "sec_uid": sec}
+    return list(targets.values())
+
+
+def load_state():
+    st = load_json(STATE_PATH, {})
+    if not isinstance(st, dict):
+        st = {}
+    st.setdefault("users", {})
+    st.setdefault("events", [])
+    return st
+
+
+def append_csv_rows(rows):
+    exists = CSV_PATH.exists()
+    with open(CSV_PATH, "a", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh)
+        if not exists:
+            w.writerow(["时间", "好友", "状态", "在线", "原始状态"])
+        for r in rows:
+            w.writerow(r)
+
+
+# --------------------------------------------------------------------------- #
+# SQLite 落库：observations（每次采样一行）/ sessions（上下线时段）/ events
+# --------------------------------------------------------------------------- #
+def _bj_text(ts):
+    return datetime.fromtimestamp(ts, BJT).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _utc_text(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def db_connect():
+    con = sqlite3.connect(str(DB_PATH), timeout=15)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
+    con.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            time_utc TEXT NOT NULL,
+            time_bj TEXT NOT NULL,
+            sec_uid TEXT NOT NULL,
+            name TEXT NOT NULL,
+            online INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            last_active INTEGER NOT NULL DEFAULT 0,
+            raw TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_obs_uid_ts ON observations(sec_uid, ts);
+        CREATE INDEX IF NOT EXISTS idx_obs_ts ON observations(ts);
+        CREATE TABLE IF NOT EXISTS sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sec_uid TEXT NOT NULL,
+            name TEXT NOT NULL,
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL,
+            duration_sec INTEGER NOT NULL,
+            start_bj TEXT NOT NULL,
+            end_bj TEXT NOT NULL,
+            ongoing INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_sess_uid_start ON sessions(sec_uid, start_ts);
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            time_bj TEXT NOT NULL,
+            sec_uid TEXT,
+            name TEXT,
+            type TEXT NOT NULL,
+            last_active INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    return con
+
+
+def db_close_stale(con, now, gap_sec=300):
+    """监控停过一段时间：把遗留在 ongoing=1 的会话按最后一次采样时间关掉，避免时长虚高。"""
+    rows = con.execute("SELECT id, start_ts, sec_uid FROM sessions WHERE ongoing=1").fetchall()
+    for sid, start, sec in rows:
+        r = con.execute(
+            "SELECT MAX(ts) FROM observations WHERE sec_uid=? AND ts < ?", (sec, now)
+        ).fetchone()
+        last_ts = r[0] if r else None
+        if last_ts is None or now - last_ts > gap_sec:
+            end = last_ts if last_ts else start
+            con.execute(
+                "UPDATE sessions SET end_ts=?, duration_sec=?, end_bj=?, ongoing=0 WHERE id=?",
+                (end, max(0, end - start), _bj_text(end), sid),
+            )
+
+
+def db_record(con, ts, sec, name, online, lat):
+    lat = int(lat or 0)
+    raw = ("last_active=" + _utc_text(lat) + " UTC") if lat else "unknown"
+    con.execute(
+        "INSERT INTO observations(ts,time_utc,time_bj,sec_uid,name,online,status,last_active,raw)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (ts, _utc_text(ts), _bj_text(ts), sec, name, 1 if online else 0,
+         "在线" if online else "离线", lat, raw),
+    )
+    row = con.execute(
+        "SELECT id, start_ts FROM sessions WHERE sec_uid=? AND ongoing=1 ORDER BY id DESC LIMIT 1",
+        (sec,),
+    ).fetchone()
+    if online:
+        if row is None:
+            con.execute(
+                "INSERT INTO sessions(sec_uid,name,start_ts,end_ts,duration_sec,start_bj,end_bj,ongoing)"
+                " VALUES(?,?,?,?,?,?,?,1)",
+                (sec, name, ts, ts, 0, _bj_text(ts), _bj_text(ts)),
+            )
+        else:
+            sid, start = row
+            con.execute(
+                "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=? WHERE id=?",
+                (name, ts, max(0, ts - start), _bj_text(ts), sid),
+            )
+    elif row is not None:
+        sid, start = row
+        con.execute(
+            "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=?, ongoing=0 WHERE id=?",
+            (name, ts, max(0, ts - start), _bj_text(ts), sid),
+        )
+
+
+def db_event(con, ts, sec, name, kind, lat):
+    con.execute(
+        "INSERT INTO events(ts,time_bj,sec_uid,name,type,last_active) VALUES(?,?,?,?,?,?)",
+        (ts, _bj_text(ts), sec, name, kind, int(lat or 0)),
+    )
+
+
+def db_backfill_from_csv(con):
+    """数据库为空时，把已有 DouyinOnline.csv 的历史采样导进来并重建 sessions。"""
+    if not CSV_PATH.exists():
+        return
+    if con.execute("SELECT COUNT(*) FROM observations").fetchone()[0] > 0:
+        return
+
+    name_to_sec = {}
+    for fn in (FRIENDS_PATH, DATA / "friends_all.json"):
+        for f in load_json(fn, []):
+            if isinstance(f, dict) and f.get("sec_uid"):
+                name_to_sec.setdefault(f.get("nickname"), f["sec_uid"])
+    for t in load_config().get("targets") or []:
+        if isinstance(t, dict) and t.get("sec_uid"):
+            name_to_sec[t.get("name")] = t["sec_uid"]
+
+    n = 0
+    with open(CSV_PATH, "r", encoding="utf-8-sig", newline="") as fh:
+        rd = csv.reader(fh)
+        next(rd, None)  # header
+        for row in rd:
+            if len(row) < 5:
+                continue
+            try:
+                dt = datetime.strptime(row[0].strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            ts = int(dt.timestamp())
+            name = row[1]
+            online = 1 if row[3].strip().lower() in ("true", "1", "在线", "yes") else 0
+            m = re.search(r"last_active=(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC", row[4] or "")
+            lat = 0
+            if m:
+                lat = int(datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+            sec = name_to_sec.get(name) or ("name:" + name)
+            con.execute(
+                "INSERT INTO observations(ts,time_utc,time_bj,sec_uid,name,online,status,last_active,raw)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (ts, _utc_text(ts), _bj_text(ts), sec, name, online,
+                 "在线" if online else "离线", lat, row[4]),
+            )
+            n += 1
+
+    # 按 observations 重建 sessions（从在线采样段推上下线，±1 分钟误差）
+    secs = [r[0] for r in con.execute("SELECT DISTINCT sec_uid FROM observations").fetchall()]
+    for sec in secs:
+        rows = con.execute(
+            "SELECT ts, name, online FROM observations WHERE sec_uid=? ORDER BY ts", (sec,)
+        ).fetchall()
+        cur = None
+        for ts, name, online in rows:
+            if online:
+                if cur is None:
+                    cur = {"start": ts, "name": name, "last": ts}
+                else:
+                    cur["last"] = ts
+                    cur["name"] = name
+            elif cur is not None:
+                con.execute(
+                    "INSERT INTO sessions(sec_uid,name,start_ts,end_ts,duration_sec,start_bj,end_bj,ongoing)"
+                    " VALUES(?,?,?,?,?,?,?,0)",
+                    (sec, cur["name"], cur["start"], ts, max(0, ts - cur["start"]),
+                     _bj_text(cur["start"]), _bj_text(ts)),
+                )
+                cur = None
+        if cur is not None:
+            con.execute(
+                "INSERT INTO sessions(sec_uid,name,start_ts,end_ts,duration_sec,start_bj,end_bj,ongoing)"
+                " VALUES(?,?,?,?,?,?,?,1)",
+                (sec, cur["name"], cur["start"], cur["last"], max(0, cur["last"] - cur["start"]),
+                 _bj_text(cur["start"]), _bj_text(cur["last"])),
+            )
+    if n:
+        print(f"[db] 从 CSV 回填 {n} 条采样记录并重建 sessions")
+
+
+def poll_once(cfg, state, friends_cache):
+    """返回 (users, events) 并更新 state。"""
+    if cfg.get("use_auto_friends", True):
+        # 刷新好友列表（按间隔）
+        last_fetch = state.get("friends_fetched_at", 0)
+        need = time.time() - last_fetch > int(cfg.get("friends_refresh_minutes", 30)) * 60
+        if need or not friends_cache:
+            try:
+                fresh = fetch_friend_list()
+                friends_cache[:] = fresh
+                save_json(FRIENDS_PATH, fresh)
+                state["friends_fetched_at"] = time.time()
+                state.pop("friends_error", None)
+            except Exception as exc:
+                state["friends_error"] = str(exc)
+        if not friends_cache:
+            cached = load_json(FRIENDS_PATH, [])
+            if isinstance(cached, list):
+                friends_cache[:] = cached
+
+    targets = build_targets(cfg, friends_cache)
+    if not targets:
+        raise RuntimeError("没有监控目标：先运行 friends 命令，或在 config.json 的 targets 里加 {name, sec_uid}")
+
+    active = fetch_active([t["sec_uid"] for t in targets])
+    now = time.time()
+    window = int(cfg.get("online_window_seconds", 60))
+    users = state["users"]
+    events = state["events"]
+    rows = []
+
+    con = db_connect()
+    db_backfill_from_csv(con)
+    db_close_stale(con, now)
+
+    for t in targets:
+        sec = t["sec_uid"]
+        name = t["name"]
+        lat = active.get(sec, 0)
+        prev = users.get(sec, {})
+        online = bool(lat) and 0 <= now - lat <= window and lat <= now + 60
+        since = prev.get("since") or 0
+        if online and not prev.get("online"):
+            since = now
+            events.insert(0, {"time": now_bjt_text(), "ts": now, "name": name, "type": "online", "last_active": lat})
+            db_event(con, now, sec, name, "online", lat)
+        elif not online and prev.get("online"):
+            since = 0
+            events.insert(0, {"time": now_bjt_text(), "ts": now, "name": name, "type": "offline", "last_active": lat})
+            db_event(con, now, sec, name, "offline", lat)
+        if not online:
+            since = since if prev.get("online") else 0
+
+        users[sec] = {
+            "name": name,
+            "sec_uid": sec,
+            "online": online,
+            "since": since if online else 0,
+            "last_active": lat,
+            "last_poll": now,
+        }
+
+        lat_text = (
+            datetime.fromtimestamp(lat, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if lat else "unknown"
+        )
+        rows.append(
+            [
+                datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                name,
+                "在线" if online else "离线",
+                "true" if online else "false",
+                f"last_active={lat_text}",
+            ]
+        )
+        db_record(con, now, sec, name, online, lat)
+
+    state["events"] = events[:500]
+    state["last_poll"] = now
+    state["last_poll_text"] = now_bjt_text()
+    state["error"] = ""
+    state["online_window_seconds"] = window
+    append_csv_rows(rows)
+    con.commit()
+    con.close()
+    return users
+
+
+def build_dashboard(state, cfg):
+    users = list(state.get("users", {}).values())
+    users.sort(key=lambda u: (not u.get("online"), u.get("name", "")))
+    def fmt_ts(ts):
+        if not ts:
+            return "—"
+        return datetime.fromtimestamp(ts, BJT).strftime("%m-%d %H:%M:%S")
+    out = []
+    for u in users:
+        lat = u.get("last_active") or 0
+        age = int(time.time() - lat) if lat else None
+        out.append(
+            {
+                "name": u.get("name"),
+                "sec_uid": u.get("sec_uid"),
+                "online": bool(u.get("online")),
+                "since": fmt_ts(u.get("since")) if u.get("since") else "",
+                "last_active": fmt_ts(lat) if lat else "未知",
+                "last_active_age_min": (age // 60) if age is not None else None,
+            }
+        )
+    return {
+        "updated_at": now_bjt_text(),
+        "last_poll_text": state.get("last_poll_text", ""),
+        "error": state.get("error", "") or state.get("friends_error", ""),
+        "online_count": sum(1 for u in users if u.get("online")),
+        "total": len(users),
+        "users": out,
+        "events": state.get("events", [])[:60],
+        "source": "api",
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 看板
+# --------------------------------------------------------------------------- #
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>抖音在线监控</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;background:#14161b;color:#e8eaef;font:14px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+  .wrap{max-width:860px;margin:0 auto;padding:20px 16px 40px}
+  h1{font-size:18px;margin:0 0 4px}
+  .sub{color:#8b93a7;font-size:12px}
+  .cards{display:flex;gap:10px;margin:14px 0}
+  .card{flex:1;background:#1b1e25;border:1px solid #2b303c;border-radius:8px;padding:10px 12px}
+  .card b{font-size:20px}
+  .err{color:#ff9aa8;margin:6px 0}
+  table{width:100%;border-collapse:collapse;margin-top:8px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #262b36;font-size:13px}
+  th{color:#8b93a7;font-weight:normal}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#555}
+  .dot.on{background:#3ddc84;box-shadow:0 0 6px #3ddc84}
+  .on-text{color:#3ddc84}
+  .off-text{color:#9aa3b5}
+  .events{margin-top:18px}
+  .ev{font-size:12px;color:#aab2c4;padding:2px 0}
+  .tag{display:inline-block;padding:0 6px;border-radius:4px;margin-right:6px}
+  .tag.on{background:#173827;color:#3ddc84}
+  .tag.off{background:#2a1e22;color:#ff9aa8}
+</style></head><body><div class="wrap">
+  <h1>抖音在线监控</h1>
+  <div class="sub" id="sub">加载中…</div>
+  <div class="err" id="err"></div>
+  <div class="cards">
+    <div class="card">当前在线<b id="online">-</b></div>
+    <div class="card">监控好友<b id="total">-</b></div>
+    <div class="card">最近采样<b id="lastpoll" style="font-size:14px">-</b></div>
+  </div>
+  <table><thead><tr><th>好友</th><th>状态</th><th>在线起始</th><th>最近活跃</th></tr></thead>
+  <tbody id="rows"></tbody></table>
+  <div class="events"><h3 style="font-size:14px;margin:0 0 6px">最近上下线</h3><div id="events"></div></div>
+</div>
+<script>
+const esc = s => String(s??'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function tick(){
+  try {
+    const r = await fetch('/api/state', {cache:'no-store'});
+    const d = await r.json();
+    document.getElementById('online').textContent = d.online_count;
+    document.getElementById('total').textContent = d.total;
+    document.getElementById('lastpoll').textContent = d.last_poll_text || '-';
+    document.getElementById('err').textContent = d.error ? ('错误：' + d.error) : '';
+    document.getElementById('rows').innerHTML = (d.users||[]).map(u =>
+      `<tr><td>${esc(u.name)}</td>
+       <td>${u.online ? '<span class="dot on"></span><span class="on-text">在线</span>' : '<span class="dot"></span><span class="off-text">离线</span>'}</td>
+       <td>${esc(u.since||'—')}</td>
+       <td>${esc(u.last_active)}${u.last_active_age_min!=null && !u.online ? '（'+u.last_active_age_min+' 分钟前）' : ''}</td></tr>`).join('');
+    document.getElementById('events').innerHTML = (d.events||[]).map(e =>
+      `<div class="ev"><span class="tag ${e.type==='online'?'on':'off'}">${e.type==='online'?'上线':'下线'}</span>${esc(e.time)} ${esc(e.name)}</div>`).join('') || '<div class="ev">暂无</div>';
+    document.getElementById('sub').textContent = '自动刷新 · 更新于 ' + d.updated_at;
+  } catch(e) { document.getElementById('err').textContent = '看板服务未连接'; }
+}
+tick(); setInterval(tick, 15000);
+</script></body></html>"""
+
+
+DASH_PASSWORD = ""
+DASH_TOKEN = ""
+
+
+class DashboardHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, body, content_type, extra_headers=None):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _authorized(self):
+        if not DASH_PASSWORD:
+            return True
+        cookie = self.headers.get("Cookie") or ""
+        for part in cookie.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "dy_auth" and hmac.compare_digest(v, DASH_TOKEN):
+                return True
+        return False
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/api/state"):
+            if not self._authorized():
+                self._send(401, '{"error":"unauthorized"}', "application/json; charset=utf-8")
+                return
+            body = json.dumps(build_dashboard(load_state(), load_config()), ensure_ascii=False)
+            self._send(200, body, "application/json; charset=utf-8")
+        elif path in ("/", "/index.html"):
+            if not self._authorized():
+                self._send(200, login_page(), "text/html; charset=utf-8")
+                return
+            self._send(200, DASHBOARD_HTML, "text/html; charset=utf-8")
+        elif path == "/logout":
+            self._send(302, "", "text/html; charset=utf-8", [("Location", "/"),
+                       ("Set-Cookie", "dy_auth=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")])
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path != "/login":
+            self.send_response(404)
+            self.end_headers()
+            return
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(min(n, 4096)).decode("utf-8", errors="replace")
+        form = parse.parse_qs(raw)
+        pw = (form.get("password") or [""])[0]
+
+        if not DASH_PASSWORD or hmac.compare_digest(pw, DASH_PASSWORD):
+            self._send(302, "", "text/html; charset=utf-8", [
+                ("Location", "/"),
+                ("Set-Cookie", f"dy_auth={DASH_TOKEN}; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax"),
+            ])
+        else:
+            self._send(401, login_page("密码不对"), "text/html; charset=utf-8")
+
+
+LOGIN_HTML = r"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>抖音在线监控 · 登录</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+       background:#14161b;color:#e8eaef;font:14px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+  .box{width:300px;background:#1b1e25;border:1px solid #2b303c;border-radius:10px;padding:22px 20px}
+  h1{font-size:17px;margin:0 0 4px}
+  p{color:#8b93a7;font-size:12px;margin:0 0 14px}
+  input{width:100%;box-sizing:border-box;padding:9px 10px;border-radius:6px;border:1px solid #333846;
+        background:#12141a;color:#e8eaef;outline:none;font-size:15px}
+  input:focus{border-color:#4f7cff}
+  button{width:100%;margin-top:12px;padding:9px;border-radius:6px;border:1px solid #3d6bff;
+         background:#3d6bff;color:#fff;font-size:14px;cursor:pointer}
+  .err{color:#ff9aa8;font-size:12px;min-height:18px;margin-top:8px}
+</style></head><body>
+<form class="box" method="post" action="/login">
+  <h1>抖音在线监控</h1>
+  <p>局域网访问需要密码</p>
+  <input type="password" name="password" placeholder="密码" autofocus autocomplete="current-password">
+  <button type="submit">进入</button>
+  <div class="err">{{ERROR}}</div>
+</form></body></html>"""
+
+
+def login_page(error=""):
+    return LOGIN_HTML.replace("{{ERROR}}", error)
+
+
+def lan_ips():
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except Exception:
+        pass
+    def is_lan(ip):
+        return ip.startswith("192.168.") or ip.startswith("10.") or bool(re.match(r"172\.(1[6-9]|2\d|3[01])\.", ip))
+    return sorted([ip for ip in ips if is_lan(ip)], key=lambda x: (not x.startswith("192.168."), x))
+
+
+def start_dashboard(host, preferred_port, password=""):
+    global DASH_PASSWORD, DASH_TOKEN
+    DASH_PASSWORD = password or ""
+    DASH_TOKEN = secrets.token_urlsafe(24)
+    for port in range(int(preferred_port), int(preferred_port) + 10):
+        try:
+            srv = http.server.ThreadingHTTPServer((host, port), DashboardHandler)
+            srv.daemon_threads = True
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            return srv, port
+        except OSError:
+            continue
+    return None, None
+
+
+# --------------------------------------------------------------------------- #
+# run
+# --------------------------------------------------------------------------- #
+_LOCK_FH = None
+
+
+def _ensure_std_streams():
+    """pythonw 启动时 stdout/stderr 为 None，重定向到 data/monitor.log。"""
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            logf = open(DATA / "monitor.log", "a", encoding="utf-8", buffering=1)
+        except Exception:
+            return
+        if sys.stdout is None:
+            sys.stdout = logf
+        if sys.stderr is None:
+            sys.stderr = logf
+
+
+def _acquire_single_instance():
+    """防止计划任务和手动启动同时跑两份（否则两份轮询 + 看板端口漂移）。"""
+    global _LOCK_FH
+    try:
+        fh = open(DATA / "monitor.lock", "a+")
+        fh.seek(0)
+        fh.write("lock" + chr(10))
+        fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                fh.close()
+                return False
+        _LOCK_FH = fh
+        return True
+    except Exception:
+        return True
+
+
+def cmd_run(args):
+    _ensure_std_streams()
+    cfg = load_config()
+    if args.once:
+        state = load_state()
+        friends = load_json(FRIENDS_PATH, [])
+        if not isinstance(friends, list):
+            friends = []
+        try:
+            users = poll_once(cfg, state, friends)
+            state["error"] = ""
+            save_json(STATE_PATH, state)
+            save_json(DASHBOARD_PATH, build_dashboard(state, cfg))
+            online = [u["name"] for u in users.values() if u.get("online")]
+            print(f"[{now_bjt_text()}] 采样完成：{len(users)} 人，在线 {len(online)} 人"
+                  + ("：" + "、".join(online) if online else ""))
+            return 0
+        except Exception as exc:
+            state["error"] = str(exc)
+            save_json(STATE_PATH, state)
+            eprint(f"[{now_bjt_text()}] 采样失败：{exc}")
+            return 1
+
+    host = str(cfg.get("host", "127.0.0.1") or "127.0.0.1")
+    password = str(cfg.get("dashboard_password", "") or "")
+    loopback = host in ("127.0.0.1", "localhost", "::1")
+    if not loopback and not password:
+        print("警告：host 不是回环地址但没有设置 dashboard_password，为安全起见改回 127.0.0.1")
+        host = "127.0.0.1"
+        loopback = True
+
+    if not _acquire_single_instance():
+        eprint("已有监控实例在运行，本次启动忽略（避免重复轮询）")
+        return 0
+
+    srv, port = start_dashboard(host, cfg.get("port", 18990), password)
+    if srv:
+        print(f"看板（本机）：http://127.0.0.1:{port}/")
+        if not loopback:
+            if host in ("0.0.0.0", "::", ""):
+                for ip in lan_ips():
+                    print(f"看板（局域网）：http://{ip}:{port}/" + ("（需要密码）" if password else ""))
+            else:
+                print(f"看板（局域网）：http://{host}:{port}/" + ("（需要密码）" if password else ""))
+    else:
+        eprint("看板端口都被占用，仍继续轮询（不开看板）")
+
+    state = load_state()
+    friends = load_json(FRIENDS_PATH, [])
+    if not isinstance(friends, list):
+        friends = []
+
+    interval = max(30, int(cfg.get("interval_seconds", 60)))
+    print(f"开始轮询，每 {interval} 秒一次；Ctrl+C 停止")
+    try:
+        while True:
+            try:
+                users = poll_once(cfg, state, friends)
+                save_json(STATE_PATH, state)
+                save_json(DASHBOARD_PATH, build_dashboard(state, cfg))
+                online = [u["name"] for u in users.values() if u.get("online")]
+                print(f"[{now_bjt_text()}] 在线 {len(online)}/{len(users)}"
+                      + ("：" + "、".join(online) if online else ""))
+            except Exception as exc:
+                state["error"] = str(exc)
+                try:
+                    save_json(STATE_PATH, state)
+                    save_json(DASHBOARD_PATH, build_dashboard(state, cfg))
+                except Exception:
+                    pass
+                eprint(f"[{now_bjt_text()}] 采样失败：{exc}")
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\n已停止")
+    finally:
+        if srv:
+            srv.shutdown()
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# main
+# --------------------------------------------------------------------------- #
+
+
+def cmd_stats(args):
+    con = db_connect()
+    db_backfill_from_csv(con)
+    con.commit()
+    obs = con.execute("SELECT COUNT(*), MIN(ts), MAX(ts) FROM observations").fetchone()
+    sess = con.execute("SELECT COUNT(*), SUM(CASE WHEN ongoing=1 THEN 1 ELSE 0 END) FROM sessions").fetchone()
+    print(f"采样记录: {obs[0]} 条"
+          + (f"（{_bj_text(obs[1])} ~ {_bj_text(obs[2])}）" if obs[0] else ""))
+    print(f"在线时段: {sess[0]} 段，其中进行中 {int(sess[1] or 0)} 段")
+    rows = con.execute(
+        "SELECT name, start_bj, end_bj, duration_sec, ongoing FROM sessions ORDER BY start_ts DESC LIMIT ?",
+        (args.limit,),
+    ).fetchall()
+    if rows:
+        print("\n最近在线时段（检测时间，±1 分钟）：")
+        print(f"{'好友':<18} {'上线(检测)':<20} {'下线(检测)':<20} {'时长':>10} 状态")
+        for name, sb, eb, dur, og in rows:
+            dur_s = f"{dur // 60}分{dur % 60}秒"
+            print(f"{name:<18} {sb:<20} {eb:<20} {dur_s:>10} {'进行中' if og else ''}")
+    con.close()
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="抖音好友在线状态监控（本地版，无浏览器）")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("set-session", help="手动输入并保存 sessionid（不回显）")
+    p.set_defaults(func=cmd_set_session)
+
+    p = sub.add_parser("parse-curl", help="解析 Edge 复制出来的 cURL 文件并保存模板")
+    p.add_argument("file", help="cURL 文本文件路径")
+    p.set_defaults(func=cmd_parse_curl)
+
+    p = sub.add_parser("probe", help="校验 sessionid 是否有效")
+    p.set_defaults(func=cmd_probe)
+
+    p = sub.add_parser("friends", help="用抓到的模板拉取一次好友列表")
+    p.set_defaults(func=cmd_friends)
+
+    p = sub.add_parser("run", help="开始轮询（默认带本地看板）")
+    p.add_argument("--once", action="store_true", help="只采样一次就退出")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("stats", help="查看 monitor.db 里的采样与上下线时段统计")
+    p.add_argument("--limit", type=int, default=20, help="显示最近多少个在线时段")
+    p.set_defaults(func=cmd_stats)
+
+    args = ap.parse_args(argv)
+    if not getattr(args, "func", None):
+        ap.print_help()
+        return 2
+    try:
+        return args.func(args)
+    except RuntimeError as exc:
+        eprint(str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

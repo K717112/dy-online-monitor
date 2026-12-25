@@ -1,0 +1,23 @@
+# 运行时数据（含登录凭证/好友信息/采样记录，绝不入库）
+monitor/data/
+monitor/captures/
+captures/
+data/
+config.json
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.lock
+sessionid.txt
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
