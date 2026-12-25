@@ -151,6 +151,19 @@ def http_json(url, **kwargs):
         raise RuntimeError(f"响应不是 JSON (HTTP {status}): {text[:200]}") from None
 
 
+def http_json_retry(url, *, retries=2, delay=2.0, **kwargs):
+    """对偶发的网络错误（SSL EOF / 超时等）做几次重试，避免整轮采样被跳过。"""
+    last = None
+    for i in range(retries + 1):
+        try:
+            return http_json(url, **kwargs)
+        except Exception as exc:
+            last = exc
+            if i < retries:
+                time.sleep(delay * (i + 1))
+    raise last
+
+
 # --------------------------------------------------------------------------- #
 # cURL 抓包解析（Edge DevTools → 网络 → 右键 → Copy → Copy as cURL (bash)）
 # --------------------------------------------------------------------------- #
@@ -429,7 +442,7 @@ def _fetch_friend_list_direct():
         "Accept": "*/*",
         "Cookie": cookie_header(),
     }
-    _, j = http_json(FRIEND_API, headers=headers)
+    _, j = http_json_retry(FRIEND_API, headers=headers)
     return normalize_friends(extract_friend_items(j))
 
 
@@ -502,7 +515,7 @@ def fetch_active(sec_uids, chunk_size=20):
         body = parse.urlencode(
             {"sec_user_ids": json.dumps(chunk, separators=(",", ":")), "source": "heartbeat"}
         ).encode("utf-8")
-        _, j = http_json(ACTIVE_API, method="POST", headers=headers, data=body)
+        _, j = http_json_retry(ACTIVE_API, method="POST", headers=headers, data=body)
         if isinstance(j, dict) and j.get("status_code") not in (0, None):
             msg = j.get("status_msg") or ""
             hint = "（登录态失效：重新登录抖音并重抓/重新填 sessionid）" if j.get("status_code") == 8 else ""
@@ -1292,6 +1305,7 @@ def cmd_run(args):
 
     interval = max(30, int(cfg.get("interval_seconds", 60)))
     print(f"开始轮询，每 {interval} 秒一次；Ctrl+C 停止")
+    next_run = time.time()
     try:
         while True:
             try:
@@ -1309,7 +1323,12 @@ def cmd_run(args):
                 except Exception:
                     pass
                 eprint(f"[{now_bjt_text()}] 采样失败：{exc}")
-            time.sleep(interval)
+            # 固定节拍：下一次 = 本次计划时刻 + interval，减少长期漂移
+            next_run += interval
+            now2 = time.time()
+            if next_run <= now2:
+                next_run = now2 + interval
+            time.sleep(max(0.0, next_run - time.time()))
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
