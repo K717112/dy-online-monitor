@@ -851,7 +851,7 @@ def rebuild_history(con, hold_seconds, window=60):
                         (sec, name, ts, ts, 0, _bj_text(ts), _bj_text(ts)),
                     )
                     cur_id = cur.lastrowid
-                    all_events.append((ts, sec, name, "online", lat))
+                    all_events.append((ts, sec, name, "online", lat, 0))
                 else:
                     last_pos = ts
                     pending = 0
@@ -867,7 +867,7 @@ def rebuild_history(con, hold_seconds, window=60):
                         "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=?, ongoing=0 WHERE id=?",
                         (name, pending, max(0, pending - start), _bj_text(pending), cur_id),
                     )
-                    all_events.append((pending, sec, name, "offline", lat))
+                    all_events.append((pending, sec, name, "offline", lat, max(0, pending - start)))
                     online = False
                     start = 0
                     last_pos = 0
@@ -889,7 +889,7 @@ def rebuild_history(con, hold_seconds, window=60):
         }
 
     all_events.sort(key=lambda x: x[0])
-    for ts, sec, name, kind, lat in all_events:
+    for ts, sec, name, kind, lat, dur in all_events:
         db_event(con, ts, sec, name, kind, lat)
     return finals, all_events
 
@@ -991,7 +991,8 @@ def poll_once(cfg, state, friends_cache):
         # 监控停过 >5 分钟：把旧会话按最可靠的时间点收尾，不把停机时间算成在线
         if prev and prev_online and prev_poll and now - prev_poll > 300:
             close_ts = pending or last_det or prev_poll
-            events.insert(0, {"time": _bj_text(close_ts), "ts": close_ts, "name": name, "type": "offline", "last_active": 0})
+            events.insert(0, {"time": _bj_text(close_ts), "ts": close_ts, "name": name, "type": "offline", "last_active": 0,
+                              "duration": max(0, close_ts - since) if since else 0})
             db_event(con, close_ts, sec, name, "offline", 0)
             db_session_close(con, sec, name, close_ts)
             prev_online = False
@@ -1019,7 +1020,8 @@ def poll_once(cfg, state, friends_cache):
                 pending = now
             if now - last_det > hold:
                 # 确认下线；下线时间回填到「最后一次命中之后第一次未命中」的采样时间
-                events.insert(0, {"time": _bj_text(pending), "ts": pending, "name": name, "type": "offline", "last_active": lat})
+                events.insert(0, {"time": _bj_text(pending), "ts": pending, "name": name, "type": "offline", "last_active": lat,
+                                  "duration": max(0, pending - since) if since else 0})
                 db_event(con, pending, sec, name, "offline", lat)
                 db_session_close(con, sec, name, pending)
                 online = False
@@ -1201,6 +1203,24 @@ document.addEventListener('input', ev => {
     drafts[el.dataset.sec] = el.value;
   }
 });
+function fmtEventTime(e){
+  if (!e.ts) return e.time || '';
+  const age = Math.max(0, Math.floor(Date.now() / 1000 - e.ts));
+  if (age < 60) return '刚刚';
+  const m = Math.floor(age / 60);
+  if (m < 60) return m + ' 分钟之前';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + ' 小时之前';
+  return e.time || '';   // 超过一天：年月日 + 时间
+}
+function fmtSession(dur){
+  dur = Math.max(0, Math.round(dur || 0));
+  if (dur < 60) return '本次共计上线 ' + dur + ' 秒';
+  const m = Math.floor(dur / 60);
+  if (m < 60) return '本次共计上线 ' + m + ' 分钟';
+  const h = Math.floor(m / 60), mm = m % 60;
+  return '本次共计上线 ' + h + ' 小时' + (mm ? ' ' + mm + ' 分钟' : '');
+}
 async function tick(){
   try {
     const r = await fetch('/api/state', {cache:'no-store'});
@@ -1234,9 +1254,11 @@ async function tick(){
           <td>${esc(u.last_active)}${age}</td></tr>`;
       }).join('');
     }
-    document.getElementById('events').innerHTML = (d.events || []).map(e =>
-      `<div class="ev"><span class="tag ${e.type === 'online' ? 'on' : 'off'}">${e.type === 'online' ? '上线' : '下线'}</span>${esc(e.time)} ${esc(e.name)}</div>`
-    ).join('') || '<div class="ev">暂无</div>';
+    document.getElementById('events').innerHTML = (d.events || []).map(e => {
+      const label = e.type === 'online' ? '上线' : '下线';
+      const durTxt = (e.type !== 'online' && e.duration != null) ? ' · ' + fmtSession(e.duration) : '';
+      return `<div class="ev"><span class="tag ${e.type === 'online' ? 'on' : 'off'}">${label}</span>${esc(fmtEventTime(e))} ${esc(e.name)}${esc(durTxt)}</div>`;
+    }).join('') || '<div class="ev">暂无</div>';
     document.getElementById('sub').textContent = '自动刷新 · 更新于 ' + d.updated_at;
   } catch (e) { document.getElementById('err').textContent = '看板服务未连接'; }
 }
@@ -1551,8 +1573,8 @@ def cmd_rebuild(args):
         }
     state["users"] = users
     state["events"] = [
-        {"time": _bj_text(ts), "ts": ts, "name": name, "type": kind, "last_active": int(lat or 0)}
-        for ts, sec, name, kind, lat in sorted(all_events, key=lambda x: x[0], reverse=True)[:500]
+        {"time": _bj_text(ts), "ts": ts, "name": name, "type": kind, "last_active": int(lat or 0), "duration": int(dur or 0)}
+        for ts, sec, name, kind, lat, dur in sorted(all_events, key=lambda x: x[0], reverse=True)[:500]
     ]
     state["online_window_seconds"] = 60
     state["online_hold_seconds"] = hold
