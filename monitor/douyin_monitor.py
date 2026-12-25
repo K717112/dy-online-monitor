@@ -1315,7 +1315,7 @@ async function toggleStar(btn){
   btn.disabled = false;
 }
 function bjtDateStr(offsetDays){
-  const ms = Date.now() + (new Date().getTimezoneOffset() + 480) * 60000 - (offsetDays || 0) * 86400000;
+  const ms = Date.now() + 480 * 60000 - (offsetDays || 0) * 86400000;   // Date.now() 是 UTC，+8h 后取 UTC 字段 = 北京时间日期
   const d = new Date(ms);
   return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
 }
