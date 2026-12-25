@@ -3,7 +3,7 @@
 用抖音网页版的登录态（Cookie `sessionid`）直接查好友的 `last_active_time`：
 
 - 每 60 秒采样一次；
-- `last_active_time` 距现在 `<= 60` 秒判「在线」（每 60 秒采样一次，所以窗口设 60 秒；再放宽会叠加抖音自身的下线延迟）；
+- 按「命中 + 容忍 + 回填下线时间」三层规则判定在线（见下面「在线判定规则」）；
 - 不需要开着浏览器、不需要打开抖音页面或「消息」面板。
 
 原理参考了这两个项目（感谢）：
@@ -52,6 +52,7 @@ python douyin_monitor.py run
   "dashboard_password": "",
   "interval_seconds": 60,
   "online_window_seconds": 60,
+  "online_hold_seconds": 300,
   "friends_refresh_minutes": 30,
   "use_auto_friends": true,
   "port": 18990,
@@ -64,13 +65,21 @@ python douyin_monitor.py run
 | `host` | 看板绑定地址，默认 `127.0.0.1`（仅本机）；要给手机/局域网看就设 `0.0.0.0`，同时**务必设置 `dashboard_password`**（`0.0.0.0` 且密码为空时会自动退回 `127.0.0.1`） |
 | `dashboard_password` | 看板登录密码；改完要重启进程生效 |
 | `interval_seconds` | 采样间隔（秒），建议 ≥ 60 |
-| `online_window_seconds` | `last_active_time` 距今多少秒内算在线（默认 60） |
+| `online_window_seconds` | 「命中」窗口：`last_active_time` 距今多少秒内算本轮命中（默认 60） |
+| `online_hold_seconds` | 「容忍」：最后一次命中后多少秒内仍算在线（默认 300，防接口 4~5 分钟刷新一次造成的假闪断） |
 | `friends_refresh_minutes` | 自动好友列表多久重拉一次（默认 30 分钟） |
 | `use_auto_friends` | 是否自动用互关好友列表；设 `false` 则只用 `targets` |
 | `port` | 看板端口，被占用会自动试 +1 到 +9 |
 | `targets` | 手动目标/备注映射：`[{"name": "备注名", "sec_uid": "MS4wLjABAAAA..."}]`；同名 `sec_uid` 在自动列表里会用这里的 `name` 覆盖昵称（写入 CSV/看板/数据库的名字就变成你设的备注） |
 
 **限制**：只对互关好友有效；对方若在抖音隐私设置里隐藏了在线状态，接口查不到（会一直显示离线）。`last_active_time` 是「最近活跃时间」，不是精确的在线/下线时刻。
+
+### 时段口径
+
+- `sessions.start` = 变为在线的第一次「命中」采样时间；
+- `sessions.end` = 确认下线时，回填到最后一次命中之后第一次未命中的采样时间；
+- 容忍期（最多 `online_hold_seconds`）内显示在线，但不会把时长算到确认下线的时刻；
+- 监控停机 >5 分钟时，旧时段按最后可靠时间收尾；停机期间不算在线。
 
 ## 看板
 
@@ -79,6 +88,27 @@ python douyin_monitor.py run
 - 打开页面先看到登录页，输入 `dashboard_password` 后下发 HttpOnly Cookie `dy_auth`（24 小时有效；进程重启后要重新登录）
 - 未登录时 `/api/state` 返回 `401`
 - 页面上能看到：当前在线人数、每个好友在线/离线、在线起始、最近活跃、最近上下线事件；每 15 秒刷新
+
+## 在线判定规则（防闪断）
+
+抖音的 `last_active_time` 大约每 4 分钟才刷新一次（实测 `15:11:26 → 15:15:26 → 15:19:26 → 15:23:26`；两次「命中」的采样最多相隔约 301 秒）。
+如果 60 秒采样、而「在线」只认 60 秒内的 `last_active_time`，就会看到「判在线 → 下一分钟判离线 → 3 分钟后再上线」的假闪断。
+
+现在的规则（三层）：
+
+| 规则 | 条件 | 结果 |
+|---|---|---|
+| 1. 命中 | 本次采样时 `last_active_time` 距今 ≤ `online_window_seconds`（默认 60s） | 本轮记为「命中」；若上一轮是离线，则**上线时间 = 本次采样时间** |
+| 2. 容忍 | 距最后一次命中 ≤ `online_hold_seconds`（默认 300s） | 即使这轮没命中，**仍算在线**（允许接口短暂没数据） |
+| 3. 确认下线 | 距最后一次命中 > `online_hold_seconds` | 判离线；**下线时间回填**到最后一次命中之后**第一次未命中**的那次采样时间 |
+
+例：12:00 命中 → 12:01/12:02/12:03/12:04 未命中 → 12:05 未命中且已超过容忍 → 判离线，下线时间记 **12:01**（不是 12:05）。
+如果 12:04 那次又命中了，则整段继续，不产生下线/上线。
+
+- `observations.online` 记录的是**本轮是否命中**（规则 1）；`sessions` 才是按上面规则算出的时段。
+- 监控停过超过 5 分钟：未结束的时段按「最后一次未命中时间 → 最后一次命中时间 → 上次采样时间」的顺序取最可靠的时间收尾，恢复后重新判定，不把停机时间算成在线。
+- **为什么默认是 300s 而不是 180s**：按实测 4~5 分钟的接口刷新周期，两次命中的采样可以相隔 301s；180s 容忍会在第三次未命中采样（约 181s）就判离线，仍会闪断。300s 才能把 4 分钟一次的正常刷新连成一段。
+  想改就在 `config.json` 里改 `online_hold_seconds`（但 180 会重新出现闪断）。
 
 ## 数据存储
 
@@ -90,10 +120,10 @@ python douyin_monitor.py run
 | 表 | 字段 | 说明 |
 |---|---|---|
 | `observations` | `id, ts, time_utc, time_bj, sec_uid, name, online, status, last_active, raw` | 每次采样、每个好友一行 |
-| `sessions` | `id, sec_uid, name, start_ts, end_ts, duration_sec, start_bj, end_bj, ongoing` | 上下线时段（`ongoing=1` 表示还在线，`end_ts` 每轮更新） |
+| `sessions` | `id, sec_uid, name, start_ts, end_ts, duration_sec, start_bj, end_bj, ongoing` | 上下线时段；`start` = 首次命中时间，`end` = 首次未命中时间（回填），`ongoing=1` 表示还在线 |
 | `events` | `id, ts, time_bj, sec_uid, name, type, last_active` | `online` / `offline` 切换事件 |
 
-- 时段口径：上线时间 = 第一次采到在线的时刻，下线时间 = 第一次采到离线的时刻，**误差 ±1 分钟**；
+- 时段口径：上线时间 = 第一次「命中」的采样时间；下线时间 = 最后一次命中之后第一次未命中的采样时间；容忍期内仍显示在线但时长不虚增；**误差 ±1 分钟**；
 - 监控停过（距上次采样 > 5 分钟）时，未结束的时段会按最后一次采样时间关闭，不虚增时长；
 - 首次启用时，如果库是空的而 CSV 有旧数据，会自动把 CSV 导入并重建时段；
 - 数据以 `data\` 为准，不要提交到 git。
@@ -144,6 +174,6 @@ Unregister-ScheduledTask -TaskName DouyinOnlineMonitor -Confirm:$false
 
 - 非公开接口：`spotlight/relation`、`active/status` 可能随时改版失效；
 - 需要 `sessionid` 有效；过期要重新登录获取；
-- 语义是「最近 60 秒内有活跃」，不是精确在线/精确下线时间；
+- 语义是「最近活跃」，不是精确在线/精确下线时间；容忍期内显示在线，确认下线后下线时间会回填；
 - 请求频率建议 ≥60 秒一次，别调快；
 - 仅供个人（监控自己的账号、查看自己可见的数据）使用。

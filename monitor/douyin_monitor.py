@@ -65,6 +65,7 @@ DEFAULT_CONFIG = {
     "dashboard_password": "",
     "interval_seconds": 60,
     "online_window_seconds": 60,
+    "online_hold_seconds": 300,
     "friends_refresh_minutes": 30,
     "use_auto_friends": True,
     "port": 18990,
@@ -640,54 +641,20 @@ def db_connect():
     return con
 
 
-def db_close_stale(con, now, gap_sec=300):
-    """监控停过一段时间：把遗留在 ongoing=1 的会话按最后一次采样时间关掉，避免时长虚高。"""
-    rows = con.execute("SELECT id, start_ts, sec_uid FROM sessions WHERE ongoing=1").fetchall()
-    for sid, start, sec in rows:
-        r = con.execute(
-            "SELECT MAX(ts) FROM observations WHERE sec_uid=? AND ts < ?", (sec, now)
-        ).fetchone()
-        last_ts = r[0] if r else None
-        if last_ts is None or now - last_ts > gap_sec:
-            end = last_ts if last_ts else start
-            con.execute(
-                "UPDATE sessions SET end_ts=?, duration_sec=?, end_bj=?, ongoing=0 WHERE id=?",
-                (end, max(0, end - start), _bj_text(end), sid),
-            )
+def _positive(ts, lat, window=60):
+    """本轮采样是否「命中」：last_active_time 在 window 秒内。"""
+    return bool(lat) and 0 <= ts - lat <= window
 
 
-def db_record(con, ts, sec, name, online, lat):
+def db_observation(con, ts, sec, name, positive, lat):
     lat = int(lat or 0)
     raw = ("last_active=" + _utc_text(lat) + " UTC") if lat else "unknown"
     con.execute(
         "INSERT INTO observations(ts,time_utc,time_bj,sec_uid,name,online,status,last_active,raw)"
         " VALUES(?,?,?,?,?,?,?,?,?)",
-        (ts, _utc_text(ts), _bj_text(ts), sec, name, 1 if online else 0,
-         "在线" if online else "离线", lat, raw),
+        (ts, _utc_text(ts), _bj_text(ts), sec, name, 1 if positive else 0,
+         "在线" if positive else "离线", lat, raw),
     )
-    row = con.execute(
-        "SELECT id, start_ts FROM sessions WHERE sec_uid=? AND ongoing=1 ORDER BY id DESC LIMIT 1",
-        (sec,),
-    ).fetchone()
-    if online:
-        if row is None:
-            con.execute(
-                "INSERT INTO sessions(sec_uid,name,start_ts,end_ts,duration_sec,start_bj,end_bj,ongoing)"
-                " VALUES(?,?,?,?,?,?,?,1)",
-                (sec, name, ts, ts, 0, _bj_text(ts), _bj_text(ts)),
-            )
-        else:
-            sid, start = row
-            con.execute(
-                "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=? WHERE id=?",
-                (name, ts, max(0, ts - start), _bj_text(ts), sid),
-            )
-    elif row is not None:
-        sid, start = row
-        con.execute(
-            "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=?, ongoing=0 WHERE id=?",
-            (name, ts, max(0, ts - start), _bj_text(ts), sid),
-        )
 
 
 def db_event(con, ts, sec, name, kind, lat):
@@ -697,8 +664,141 @@ def db_event(con, ts, sec, name, kind, lat):
     )
 
 
-def db_backfill_from_csv(con):
-    """数据库为空时，把已有 DouyinOnline.csv 的历史采样导进来并重建 sessions。"""
+def _ongoing_session(con, sec):
+    return con.execute(
+        "SELECT id, start_ts FROM sessions WHERE sec_uid=? AND ongoing=1 ORDER BY id DESC LIMIT 1",
+        (sec,),
+    ).fetchone()
+
+
+def db_session_open(con, sec, name, ts):
+    row = _ongoing_session(con, sec)
+    if row is None:
+        con.execute(
+            "INSERT INTO sessions(sec_uid,name,start_ts,end_ts,duration_sec,start_bj,end_bj,ongoing)"
+            " VALUES(?,?,?,?,?,?,?,1)",
+            (sec, name, ts, ts, 0, _bj_text(ts), _bj_text(ts)),
+        )
+    else:
+        db_session_set_end(con, sec, name, ts)
+
+
+def db_session_set_end(con, sec, name, end_ts):
+    """更新 ongoing 会话的 end/duration（end_ts 可以是回填的下线时间）。"""
+    row = _ongoing_session(con, sec)
+    if row is None:
+        return
+    sid, start = row
+    con.execute(
+        "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=? WHERE id=?",
+        (name, int(end_ts), max(0, int(end_ts) - int(start)), _bj_text(end_ts), sid),
+    )
+
+
+def db_session_close(con, sec, name, end_ts):
+    row = _ongoing_session(con, sec)
+    if row is None:
+        return
+    sid, start = row
+    con.execute(
+        "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=?, ongoing=0 WHERE id=?",
+        (name, int(end_ts), max(0, int(end_ts) - int(start)), _bj_text(end_ts), sid),
+    )
+
+
+def rebuild_history(con, hold_seconds, window=60):
+    """按新规则从 observations 全量重建 sessions / events，并重算 observations.online（是否命中）。
+
+    规则：
+      1. last_active 在 window 秒内 => 本轮「命中」；离线->命中 时，上线时间 = 该次采样时间；
+      2. 最后一次命中之后 hold 秒内仍算在线（显示在线，允许接口短暂没数据）；
+      3. 超过 hold 仍无命中 => 确认下线，但下线时间回填到「最后一次命中之后第一次未命中」的采样时间。
+    返回 (finals, all_events)。只依赖 observations 的 ts 与 last_active。
+    """
+    rows = con.execute(
+        "SELECT id, ts, sec_uid, name, last_active FROM observations ORDER BY ts, id"
+    ).fetchall()
+
+    upd = []
+    for oid, ts, sec, name, lat in rows:
+        pos = 1 if _positive(ts, lat, window) else 0
+        upd.append((pos, "在线" if pos else "离线", oid))
+    con.executemany("UPDATE observations SET online=?, status=? WHERE id=?", upd)
+
+    con.execute("DELETE FROM sessions")
+    con.execute("DELETE FROM events")
+
+    by_sec = {}
+    for oid, ts, sec, name, lat in rows:
+        by_sec.setdefault(sec, []).append((ts, name, lat))
+
+    finals = {}
+    all_events = []
+    for sec, items in by_sec.items():
+        online = False
+        start = 0
+        last_pos = 0
+        pending = 0
+        cur_id = None
+        for ts, name, lat in items:
+            pos = _positive(ts, lat, window)
+            if pos:
+                if not online:
+                    online = True
+                    start = ts
+                    last_pos = ts
+                    pending = 0
+                    cur = con.execute(
+                        "INSERT INTO sessions(sec_uid,name,start_ts,end_ts,duration_sec,start_bj,end_bj,ongoing)"
+                        " VALUES(?,?,?,?,?,?,?,1)",
+                        (sec, name, ts, ts, 0, _bj_text(ts), _bj_text(ts)),
+                    )
+                    cur_id = cur.lastrowid
+                    all_events.append((ts, sec, name, "online", lat))
+                else:
+                    last_pos = ts
+                    pending = 0
+                    con.execute(
+                        "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=? WHERE id=?",
+                        (name, ts, max(0, ts - start), _bj_text(ts), cur_id),
+                    )
+            elif online:
+                if not pending:
+                    pending = ts
+                if ts - last_pos > hold_seconds:
+                    con.execute(
+                        "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=?, ongoing=0 WHERE id=?",
+                        (name, pending, max(0, pending - start), _bj_text(pending), cur_id),
+                    )
+                    all_events.append((pending, sec, name, "offline", lat))
+                    online = False
+                    start = 0
+                    last_pos = 0
+                    pending = 0
+                    cur_id = None
+                else:
+                    con.execute(
+                        "UPDATE sessions SET name=?, end_ts=?, duration_sec=?, end_bj=? WHERE id=?",
+                        (name, pending, max(0, pending - start), _bj_text(pending), cur_id),
+                    )
+        finals[sec] = {
+            "name": items[-1][1],
+            "online": online,
+            "since": start if online else 0,
+            "last_online_detect": last_pos if online else 0,
+            "pending_offline_ts": pending if online else 0,
+            "last_active": int(items[-1][2] or 0),
+            "last_poll": int(items[-1][0]),
+        }
+
+    all_events.sort(key=lambda x: x[0])
+    for ts, sec, name, kind, lat in all_events:
+        db_event(con, ts, sec, name, kind, lat)
+    return finals, all_events
+
+
+def db_backfill_from_csv(con, hold=None):
+    """数据库为空时，把已有 DouyinOnline.csv 的历史采样导进来，再按新规则重建 sessions。"""
     if not CSV_PATH.exists():
         return
     if con.execute("SELECT COUNT(*) FROM observations").fetchone()[0] > 0:
@@ -716,7 +816,7 @@ def db_backfill_from_csv(con):
     n = 0
     with open(CSV_PATH, "r", encoding="utf-8-sig", newline="") as fh:
         rd = csv.reader(fh)
-        next(rd, None)  # header
+        next(rd, None)
         for row in rd:
             if len(row) < 5:
                 continue
@@ -739,44 +839,16 @@ def db_backfill_from_csv(con):
                  "在线" if online else "离线", lat, row[4]),
             )
             n += 1
-
-    # 按 observations 重建 sessions（从在线采样段推上下线，±1 分钟误差）
-    secs = [r[0] for r in con.execute("SELECT DISTINCT sec_uid FROM observations").fetchall()]
-    for sec in secs:
-        rows = con.execute(
-            "SELECT ts, name, online FROM observations WHERE sec_uid=? ORDER BY ts", (sec,)
-        ).fetchall()
-        cur = None
-        for ts, name, online in rows:
-            if online:
-                if cur is None:
-                    cur = {"start": ts, "name": name, "last": ts}
-                else:
-                    cur["last"] = ts
-                    cur["name"] = name
-            elif cur is not None:
-                con.execute(
-                    "INSERT INTO sessions(sec_uid,name,start_ts,end_ts,duration_sec,start_bj,end_bj,ongoing)"
-                    " VALUES(?,?,?,?,?,?,?,0)",
-                    (sec, cur["name"], cur["start"], ts, max(0, ts - cur["start"]),
-                     _bj_text(cur["start"]), _bj_text(ts)),
-                )
-                cur = None
-        if cur is not None:
-            con.execute(
-                "INSERT INTO sessions(sec_uid,name,start_ts,end_ts,duration_sec,start_bj,end_bj,ongoing)"
-                " VALUES(?,?,?,?,?,?,?,1)",
-                (sec, cur["name"], cur["start"], cur["last"], max(0, cur["last"] - cur["start"]),
-                 _bj_text(cur["start"]), _bj_text(cur["last"])),
-            )
     if n:
-        print(f"[db] 从 CSV 回填 {n} 条采样记录并重建 sessions")
+        if hold is None:
+            hold = int(load_config().get("online_hold_seconds", 300))
+        rebuild_history(con, hold)
+        print(f"[db] 从 CSV 回填 {n} 条采样记录，并按新规则重建 sessions")
 
 
 def poll_once(cfg, state, friends_cache):
-    """返回 (users, events) 并更新 state。"""
+    """返回 (users, events) 并更新 state。新规则：命中 60s / 容忍在线 hold 秒 / 下线时间回填。"""
     if cfg.get("use_auto_friends", True):
-        # 刷新好友列表（按间隔）
         last_fetch = state.get("friends_fetched_at", 0)
         need = time.time() - last_fetch > int(cfg.get("friends_refresh_minutes", 30)) * 60
         if need or not friends_cache:
@@ -798,33 +870,73 @@ def poll_once(cfg, state, friends_cache):
         raise RuntimeError("没有监控目标：先运行 friends 命令，或在 config.json 的 targets 里加 {name, sec_uid}")
 
     active = fetch_active([t["sec_uid"] for t in targets])
-    now = time.time()
-    window = int(cfg.get("online_window_seconds", 60))
+    now = int(time.time())
+    window = int(cfg.get("online_window_seconds", 60))   # Rule 1：命中窗口
+    hold = int(cfg.get("online_hold_seconds", 300))      # Rule 2/3：命中后仍算在线的容忍时长
     users = state["users"]
     events = state["events"]
     rows = []
 
     con = db_connect()
-    db_backfill_from_csv(con)
-    db_close_stale(con, now)
+    db_backfill_from_csv(con, hold)
 
     for t in targets:
         sec = t["sec_uid"]
         name = t["name"]
-        lat = active.get(sec, 0)
+        lat = int(active.get(sec, 0) or 0)
         prev = users.get(sec, {})
-        online = bool(lat) and 0 <= now - lat <= window and lat <= now + 60
-        since = prev.get("since") or 0
-        if online and not prev.get("online"):
-            since = now
-            events.insert(0, {"time": now_bjt_text(), "ts": now, "name": name, "type": "online", "last_active": lat})
-            db_event(con, now, sec, name, "online", lat)
-        elif not online and prev.get("online"):
+        prev_online = bool(prev.get("online"))
+        since = int(prev.get("since") or 0)
+        last_det = int(prev.get("last_online_detect") or 0) or since
+        pending = int(prev.get("pending_offline_ts") or 0)
+        prev_poll = int(prev.get("last_poll") or 0)
+
+        # 监控停过 >5 分钟：把旧会话按最可靠的时间点收尾，不把停机时间算成在线
+        if prev and prev_online and prev_poll and now - prev_poll > 300:
+            close_ts = pending or last_det or prev_poll
+            events.insert(0, {"time": _bj_text(close_ts), "ts": close_ts, "name": name, "type": "offline", "last_active": 0})
+            db_event(con, close_ts, sec, name, "offline", 0)
+            db_session_close(con, sec, name, close_ts)
+            prev_online = False
             since = 0
-            events.insert(0, {"time": now_bjt_text(), "ts": now, "name": name, "type": "offline", "last_active": lat})
-            db_event(con, now, sec, name, "offline", lat)
-        if not online:
-            since = since if prev.get("online") else 0
+            last_det = 0
+            pending = 0
+
+        pos = _positive(now, lat, window)
+
+        if pos:
+            if not prev_online:
+                since = now
+                events.insert(0, {"time": now_bjt_text(), "ts": now, "name": name, "type": "online", "last_active": lat})
+                db_event(con, now, sec, name, "online", lat)
+                db_session_open(con, sec, name, now)
+            else:
+                if not since:
+                    since = now
+                db_session_set_end(con, sec, name, now)
+            last_det = now
+            pending = 0
+            online = True
+        elif prev_online:
+            if not pending:
+                pending = now
+            if now - last_det > hold:
+                # 确认下线；下线时间回填到「最后一次命中之后第一次未命中」的采样时间
+                events.insert(0, {"time": _bj_text(pending), "ts": pending, "name": name, "type": "offline", "last_active": lat})
+                db_event(con, pending, sec, name, "offline", lat)
+                db_session_close(con, sec, name, pending)
+                online = False
+                since = 0
+                last_det = 0
+                pending = 0
+            else:
+                online = True
+                db_session_set_end(con, sec, name, pending)
+        else:
+            online = False
+            since = 0
+            pending = 0
+            last_det = 0
 
         users[sec] = {
             "name": name,
@@ -833,27 +945,28 @@ def poll_once(cfg, state, friends_cache):
             "since": since if online else 0,
             "last_active": lat,
             "last_poll": now,
+            "last_online_detect": last_det if online else 0,
+            "pending_offline_ts": pending if online else 0,
         }
 
-        lat_text = (
-            datetime.fromtimestamp(lat, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if lat else "unknown"
-        )
+        lat_text = (_utc_text(lat) + " UTC") if lat else "unknown"
         rows.append(
             [
-                datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                _utc_text(now),
                 name,
                 "在线" if online else "离线",
                 "true" if online else "false",
                 f"last_active={lat_text}",
             ]
         )
-        db_record(con, now, sec, name, online, lat)
+        db_observation(con, now, sec, name, pos, lat)
 
     state["events"] = events[:500]
     state["last_poll"] = now
     state["last_poll_text"] = now_bjt_text()
     state["error"] = ""
     state["online_window_seconds"] = window
+    state["online_hold_seconds"] = hold
     append_csv_rows(rows)
     con.commit()
     con.close()
@@ -1210,6 +1323,43 @@ def cmd_run(args):
 # --------------------------------------------------------------------------- #
 
 
+def cmd_rebuild(args):
+    """按当前规则从 observations 重建 sessions/events，并同步 state.json。"""
+    cfg = load_config()
+    hold = int(cfg.get("online_hold_seconds", 300))
+    con = db_connect()
+    finals, all_events = rebuild_history(con, hold)
+
+    state = load_state()
+    users = {}
+    for sec, f in finals.items():
+        users[sec] = {
+            "name": f["name"],
+            "sec_uid": sec,
+            "online": bool(f["online"]),
+            "since": f["since"],
+            "last_active": f["last_active"],
+            "last_poll": f["last_poll"],
+            "last_online_detect": f["last_online_detect"] if f["online"] else 0,
+            "pending_offline_ts": f["pending_offline_ts"] if f["online"] else 0,
+        }
+    state["users"] = users
+    state["events"] = [
+        {"time": _bj_text(ts), "ts": ts, "name": name, "type": kind, "last_active": int(lat or 0)}
+        for ts, sec, name, kind, lat in sorted(all_events, key=lambda x: x[0], reverse=True)[:500]
+    ]
+    state["online_window_seconds"] = 60
+    state["online_hold_seconds"] = hold
+    save_json(STATE_PATH, state)
+    save_json(DASHBOARD_PATH, build_dashboard(state, cfg))
+    con.commit()
+    n_sessions = con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+    n_events = con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    print(f"已按 hold={hold}s 重建：{len(finals)} 个好友，{n_sessions} 段在线时段，{n_events} 个上下线事件")
+    con.close()
+    return 0
+
+
 def cmd_stats(args):
     con = db_connect()
     db_backfill_from_csv(con)
@@ -1218,7 +1368,8 @@ def cmd_stats(args):
     sess = con.execute("SELECT COUNT(*), SUM(CASE WHEN ongoing=1 THEN 1 ELSE 0 END) FROM sessions").fetchone()
     print(f"采样记录: {obs[0]} 条"
           + (f"（{_bj_text(obs[1])} ~ {_bj_text(obs[2])}）" if obs[0] else ""))
-    print(f"在线时段: {sess[0]} 段，其中进行中 {int(sess[1] or 0)} 段")
+    print(f"在线时段: {sess[0]} 段，其中进行中 {int(sess[1] or 0)} 段"
+          f"（命中窗口 {load_config().get('online_window_seconds', 60)}s / 容忍 {load_config().get('online_hold_seconds', 300)}s）")
     rows = con.execute(
         "SELECT name, start_bj, end_bj, duration_sec, ongoing FROM sessions ORDER BY start_ts DESC LIMIT ?",
         (args.limit,),
@@ -1227,6 +1378,7 @@ def cmd_stats(args):
         print("\n最近在线时段（检测时间，±1 分钟）：")
         print(f"{'好友':<18} {'上线(检测)':<20} {'下线(检测)':<20} {'时长':>10} 状态")
         for name, sb, eb, dur, og in rows:
+            dur = int(dur)
             dur_s = f"{dur // 60}分{dur % 60}秒"
             print(f"{name:<18} {sb:<20} {eb:<20} {dur_s:>10} {'进行中' if og else ''}")
     con.close()
@@ -1257,6 +1409,9 @@ def main(argv=None):
     p = sub.add_parser("stats", help="查看 monitor.db 里的采样与上下线时段统计")
     p.add_argument("--limit", type=int, default=20, help="显示最近多少个在线时段")
     p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("rebuild", help="按当前规则从 observations 重建 sessions/events（并同步 state.json）")
+    p.set_defaults(func=cmd_rebuild)
 
     args = ap.parse_args(argv)
     if not getattr(args, "func", None):

@@ -6,5 +6,6 @@
   "friends_refresh_minutes": 30,
   "use_auto_friends": true,
   "port": 18990,
-  "targets": []
+  "targets": [],
+  "online_hold_seconds": 300
 }
