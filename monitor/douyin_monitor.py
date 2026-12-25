@@ -564,18 +564,28 @@ def cmd_probe(_args):
 # 目标列表 / 状态 / 轮询
 # --------------------------------------------------------------------------- #
 def build_targets(cfg, friends):
-    """合并 config.json 里的手动目标（name 覆盖昵称 = 备注）与自动好友列表。"""
+    """合并 config.json 里的手动目标（name = 备注）与自动好友列表。
+    返回 [{sec_uid, name(显示名: 备注优先), nickname(接口昵称), remark(手设备注)}]"""
     targets = {}
     if cfg.get("use_auto_friends", True):
         for f in friends:
-            targets[f["sec_uid"]] = {"name": f.get("nickname") or f["sec_uid"][:10], "sec_uid": f["sec_uid"]}
+            sec = f["sec_uid"]
+            nick = f.get("nickname") or sec[:10]
+            targets[sec] = {"sec_uid": sec, "nickname": nick, "remark": "", "name": nick}
     for t in cfg.get("targets") or []:
         if not isinstance(t, dict):
             continue
         sec = t.get("sec_uid") or t.get("sec_user_id")
         if not sec:
             continue
-        targets[sec] = {"name": t.get("name") or targets.get(sec, {}).get("name") or sec[:10], "sec_uid": sec}
+        nm = (t.get("name") or "").strip()
+        cur = targets.get(sec)
+        if cur is None:
+            cur = {"sec_uid": sec, "nickname": nm or sec[:10], "remark": "", "name": nm or sec[:10]}
+        if nm:
+            cur["remark"] = nm
+            cur["name"] = nm
+        targets[sec] = cur
     return list(targets.values())
 
 
@@ -586,6 +596,78 @@ def load_state():
     st.setdefault("users", {})
     st.setdefault("events", [])
     return st
+
+
+def set_remark(sec_uid, remark):
+    """看板设置备注：写回 config.json 的 targets，并同步 state / DB 的名字。返回 (ok, name_or_error)。"""
+    sec_uid = (sec_uid or "").strip()
+    remark = " ".join((remark or "").split())[:40]   # 去换行/折叠空格，限 40 字
+    if not sec_uid:
+        return False, "缺少 sec_uid"
+
+    cfg = load_config()
+    auto = cfg.get("use_auto_friends", True)
+    friends = load_json(FRIENDS_PATH, [])
+    nick = ""
+    for f in friends:
+        if isinstance(f, dict) and f.get("sec_uid") == sec_uid:
+            nick = f.get("nickname") or ""
+            break
+
+    out = []
+    replaced = False
+    for t in cfg.get("targets") or []:
+        if not isinstance(t, dict):
+            continue
+        tsec = t.get("sec_uid") or t.get("sec_user_id")
+        if tsec == sec_uid:
+            if replaced:
+                continue
+            replaced = True
+            if remark:
+                out.append({"name": remark, "sec_uid": sec_uid})
+            elif auto and nick:
+                pass  # 清空备注：丢掉 override，自动列表会显示回昵称
+            else:
+                out.append({"name": nick or t.get("name") or sec_uid[:10], "sec_uid": sec_uid})
+        else:
+            out.append(t)
+    if remark and not replaced:
+        out.append({"name": remark, "sec_uid": sec_uid})
+    cfg["targets"] = out
+    save_json(CONFIG_PATH, cfg)
+
+    new_name = remark or nick or sec_uid[:10]
+
+    state = load_state()
+    u = state.get("users", {}).get(sec_uid)
+    if isinstance(u, dict):
+        old_name = u.get("name")
+        u["name"] = new_name
+        u["remark"] = remark
+        if nick:
+            u["nickname"] = nick
+        elif not u.get("nickname"):
+            u["nickname"] = new_name
+        # 事件列表里同样按名字替换（事件没有 sec_uid，只按旧显示名匹配）
+        for ev in state.get("events", []):
+            if isinstance(ev, dict) and ev.get("name") == old_name:
+                ev["name"] = new_name
+        save_json(STATE_PATH, state)
+
+    # 历史/时段/事件里该 sec_uid 的名字统一改成新显示名
+    con = db_connect()
+    con.execute("UPDATE observations SET name=? WHERE sec_uid=?", (new_name, sec_uid))
+    con.execute("UPDATE sessions SET name=? WHERE sec_uid=?", (new_name, sec_uid))
+    con.execute("UPDATE events SET name=? WHERE sec_uid=?", (new_name, sec_uid))
+    con.commit()
+    con.close()
+
+    try:
+        save_json(DASHBOARD_PATH, build_dashboard(state, cfg))
+    except Exception:
+        pass
+    return True, new_name
 
 
 def append_csv_rows(rows):
@@ -954,6 +1036,8 @@ def poll_once(cfg, state, friends_cache):
 
         users[sec] = {
             "name": name,
+            "nickname": t.get("nickname") or name,
+            "remark": t.get("remark") or "",
             "sec_uid": sec,
             "online": online,
             "since": since if online else 0,
@@ -994,18 +1078,24 @@ def build_dashboard(state, cfg):
         if not ts:
             return "—"
         return datetime.fromtimestamp(ts, BJT).strftime("%m-%d %H:%M:%S")
+    now = int(time.time())
     out = []
     for u in users:
         lat = u.get("last_active") or 0
-        age = int(time.time() - lat) if lat else None
+        age = (now - int(lat)) if lat else None
+        online = bool(u.get("online"))
+        since = u.get("since") or 0
         out.append(
             {
                 "name": u.get("name"),
+                "nickname": u.get("nickname") or u.get("name"),
+                "remark": u.get("remark") or "",
                 "sec_uid": u.get("sec_uid"),
-                "online": bool(u.get("online")),
-                "since": fmt_ts(u.get("since")) if u.get("since") else "",
+                "online": online,
+                "since": fmt_ts(since) if since else "",
+                "online_seconds": max(0, now - int(since)) if online and since else None,
                 "last_active": fmt_ts(lat) if lat else "未知",
-                "last_active_age_min": (age // 60) if age is not None else None,
+                "last_active_age": int(age) if age is not None else None,
             }
         )
     return {
@@ -1029,20 +1119,26 @@ DASHBOARD_HTML = r"""<!doctype html>
 <style>
   :root{color-scheme:dark}
   body{margin:0;background:#14161b;color:#e8eaef;font:14px/1.6 "Microsoft YaHei",system-ui,sans-serif}
-  .wrap{max-width:860px;margin:0 auto;padding:20px 16px 40px}
+  .wrap{max-width:980px;margin:0 auto;padding:20px 16px 40px}
   h1{font-size:18px;margin:0 0 4px}
   .sub{color:#8b93a7;font-size:12px}
   .cards{display:flex;gap:10px;margin:14px 0}
   .card{flex:1;background:#1b1e25;border:1px solid #2b303c;border-radius:8px;padding:10px 12px}
   .card b{font-size:20px}
   .err{color:#ff9aa8;margin:6px 0}
-  table{width:100%;border-collapse:collapse;margin-top:8px}
-  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #262b36;font-size:13px}
+  .tablewrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;margin-top:8px;min-width:850px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #262b36;font-size:13px;white-space:nowrap}
   th{color:#8b93a7;font-weight:normal}
   .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#555}
   .dot.on{background:#3ddc84;box-shadow:0 0 6px #3ddc84}
   .on-text{color:#3ddc84}
   .off-text{color:#9aa3b5}
+  .dur{color:#ffd479}
+  .rmin{width:118px;box-sizing:border-box;padding:4px 6px;border-radius:5px;border:1px solid #333846;background:#12141a;color:#e8eaef;font-size:12px;outline:none}
+  .rmin:focus{border-color:#4f7cff}
+  .rmbtn{margin-left:4px;padding:4px 8px;border-radius:5px;border:1px solid #3d6bff;background:#2b3f8f;color:#dfe7ff;font-size:12px;cursor:pointer}
+  .rmbtn:disabled{opacity:.5}
   .events{margin-top:18px}
   .ev{font-size:12px;color:#aab2c4;padding:2px 0}
   .tag{display:inline-block;padding:0 6px;border-radius:4px;margin-right:6px}
@@ -1057,29 +1153,82 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="card">监控好友<b id="total">-</b></div>
     <div class="card">最近采样<b id="lastpoll" style="font-size:14px">-</b></div>
   </div>
-  <table><thead><tr><th>好友</th><th>状态</th><th>在线起始</th><th>最近活跃</th></tr></thead>
+  <div class="tablewrap">
+  <table><thead><tr><th>好友</th><th>备注</th><th>状态</th><th>已在线</th><th>在线起始</th><th>最近活跃</th></tr></thead>
   <tbody id="rows"></tbody></table>
+  </div>
   <div class="events"><h3 style="font-size:14px;margin:0 0 6px">最近上下线</h3><div id="events"></div></div>
 </div>
 <script>
-const esc = s => String(s??'').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function fmtDur(sec){
+  sec = Math.max(0, Math.floor(sec || 0));
+  if (sec < 60) return sec + ' 秒';
+  const m = Math.floor(sec / 60);
+  if (m < 60) return m + ' 分钟';
+  const h = Math.floor(m / 60), mm = m % 60;
+  if (h < 24) return h + ' 小时' + (mm ? ' ' + mm + ' 分钟' : '');
+  const d = Math.floor(h / 24), hh = h % 24;
+  return d + ' 天' + (hh ? ' ' + hh + ' 小时' : '');
+}
+function fmtAge(sec){
+  if (sec == null) return '';
+  if (sec < 60) return '刚刚';
+  return fmtDur(sec) + '前';
+}
+async function saveRemark(btn){
+  const cell = btn.closest('.rmcell');
+  const inp = cell.querySelector('input');
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/remark', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({sec_uid: btn.dataset.sec, remark: inp.value.trim()})
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) { alert(j.error || ('保存失败 HTTP ' + r.status)); }
+    else { await tick(); }
+  } catch (e) { alert('保存失败：' + e); }
+  btn.disabled = false;
+}
 async function tick(){
   try {
     const r = await fetch('/api/state', {cache:'no-store'});
+    if (r.status === 401) { location.href = '/'; return; }
     const d = await r.json();
     document.getElementById('online').textContent = d.online_count;
     document.getElementById('total').textContent = d.total;
     document.getElementById('lastpoll').textContent = d.last_poll_text || '-';
     document.getElementById('err').textContent = d.error ? ('错误：' + d.error) : '';
-    document.getElementById('rows').innerHTML = (d.users||[]).map(u =>
-      `<tr><td>${esc(u.name)}</td>
-       <td>${u.online ? '<span class="dot on"></span><span class="on-text">在线</span>' : '<span class="dot"></span><span class="off-text">离线</span>'}</td>
-       <td>${esc(u.since||'—')}</td>
-       <td>${esc(u.last_active)}${u.last_active_age_min!=null && !u.online ? '（'+u.last_active_age_min+' 分钟前）' : ''}</td></tr>`).join('');
-    document.getElementById('events').innerHTML = (d.events||[]).map(e =>
-      `<div class="ev"><span class="tag ${e.type==='online'?'on':'off'}">${e.type==='online'?'上线':'下线'}</span>${esc(e.time)} ${esc(e.name)}</div>`).join('') || '<div class="ev">暂无</div>';
+    // 正在输入备注时不要重绘表格，避免打断输入
+    const ae = document.activeElement;
+    const editing = !!(ae && ae.tagName === 'INPUT');
+    if (!editing) {
+      document.getElementById('rows').innerHTML = (d.users || []).map(u => {
+        const sec = esc(u.sec_uid || '');
+        const online = !!u.online;
+        const status = online
+          ? '<span class="dot on"></span><span class="on-text">在线</span>'
+          : '<span class="dot"></span><span class="off-text">离线</span>';
+        const dur = (online && u.online_seconds != null)
+          ? '<span class="dur">' + esc(fmtDur(u.online_seconds)) + '</span>'
+          : '—';
+        const age = (u.last_active_age != null) ? '（' + esc(fmtAge(u.last_active_age)) + '）' : '';
+        return `<tr>
+          <td>${esc(u.nickname || u.name || '')}</td>
+          <td class="rmcell"><input class="rmin" value="${esc(u.remark || '')}" placeholder="备注" maxlength="40"><button class="rmbtn" data-sec="${sec}" onclick="saveRemark(this)">保存</button></td>
+          <td>${status}</td>
+          <td>${dur}</td>
+          <td>${esc(u.since || '—')}</td>
+          <td>${esc(u.last_active)}${age}</td></tr>`;
+      }).join('');
+    }
+    document.getElementById('events').innerHTML = (d.events || []).map(e =>
+      `<div class="ev"><span class="tag ${e.type === 'online' ? 'on' : 'off'}">${e.type === 'online' ? '上线' : '下线'}</span>${esc(e.time)} ${esc(e.name)}</div>`
+    ).join('') || '<div class="ev">暂无</div>';
     document.getElementById('sub').textContent = '自动刷新 · 更新于 ' + d.updated_at;
-  } catch(e) { document.getElementById('err').textContent = '看板服务未连接'; }
+  } catch (e) { document.getElementById('err').textContent = '看板服务未连接'; }
 }
 tick(); setInterval(tick, 15000);
 </script></body></html>"""
@@ -1136,6 +1285,26 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if path == "/api/remark":
+            if not self._authorized():
+                self._send(401, '{"ok":false,"error":"unauthorized"}', "application/json; charset=utf-8")
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(n, 8192)).decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw) if raw else {}
+            except Exception:
+                self._send(400, '{"ok":false,"error":"invalid json"}', "application/json; charset=utf-8")
+                return
+            ok, msg = set_remark(data.get("sec_uid"), data.get("remark"))
+            if ok:
+                body = json.dumps({"ok": True, "name": msg}, ensure_ascii=False)
+                self._send(200, body, "application/json; charset=utf-8")
+            else:
+                body = json.dumps({"ok": False, "error": msg}, ensure_ascii=False)
+                self._send(400, body, "application/json; charset=utf-8")
+            return
+
         if path != "/login":
             self.send_response(404)
             self.end_headers()
@@ -1351,10 +1520,14 @@ def cmd_rebuild(args):
     finals, all_events = rebuild_history(con, hold)
 
     state = load_state()
+    targets = {t["sec_uid"]: t for t in build_targets(cfg, load_json(FRIENDS_PATH, []))}
     users = {}
     for sec, f in finals.items():
+        tg = targets.get(sec) or {}
         users[sec] = {
-            "name": f["name"],
+            "name": tg.get("name") or f["name"],
+            "nickname": tg.get("nickname") or f["name"],
+            "remark": tg.get("remark") or "",
             "sec_uid": sec,
             "online": bool(f["online"]),
             "since": f["since"],
