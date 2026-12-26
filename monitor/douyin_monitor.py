@@ -1100,13 +1100,13 @@ def poll_once(cfg, state, friends_cache):
 
 def build_dashboard(state, cfg):
     users = list(state.get("users", {}).values())
-    users.sort(key=lambda u: (not u.get("online"), u.get("name", "")))
+    starred = {str(x) for x in (cfg.get("starred") or []) if isinstance(x, str) and x}
+    users.sort(key=lambda u: (not u.get("online"), not ((u.get("sec_uid") or "") in starred), (u.get("name") or "").lower()))
     def fmt_ts(ts):
         if not ts:
             return "—"
         return datetime.fromtimestamp(ts, BJT).strftime("%m-%d %H:%M:%S")
     now = int(time.time())
-    starred = {str(x) for x in (cfg.get("starred") or []) if isinstance(x, str) and x}
     out = []
     for u in users:
         lat = u.get("last_active") or 0
@@ -1215,7 +1215,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .card b{font-size:20px}
   .err{color:#ff9aa8;margin:6px 0}
   .tablewrap{overflow-x:auto}
-  table{width:100%;border-collapse:collapse;margin-top:8px;min-width:850px}
+  table{width:100%;border-collapse:collapse;margin-top:8px;min-width:620px}
   th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #262b36;font-size:13px;white-space:nowrap}
   th{color:#8b93a7;font-weight:normal}
   .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#555}
@@ -1223,10 +1223,14 @@ DASHBOARD_HTML = r"""<!doctype html>
   .on-text{color:#3ddc84}
   .off-text{color:#9aa3b5}
   .dur{color:#ffd479}
-  .rmin{width:118px;box-sizing:border-box;padding:4px 6px;border-radius:5px;border:1px solid #333846;background:#12141a;color:#e8eaef;font-size:12px;outline:none}
-  .rmin:focus{border-color:#4f7cff}
-  .rmbtn{margin-left:4px;padding:4px 8px;border-radius:5px;border:1px solid #3d6bff;background:#2b3f8f;color:#dfe7ff;font-size:12px;cursor:pointer}
-  .rmbtn:disabled{opacity:.5}
+  .editbtn{background:none;border:none;color:#5c6478;cursor:pointer;padding:2px 4px;margin-left:2px;vertical-align:middle;line-height:1;border-radius:4px}
+  .editbtn:hover{color:#e8eaef;background:#2b303c}
+  .editbtn svg{display:block}
+  .rmedit{width:150px;box-sizing:border-box;padding:4px 6px;border-radius:5px;border:1px solid #4f7cff;background:#12141a;color:#e8eaef;font-size:12px;outline:none;vertical-align:middle}
+  .rmsave,.rmcancel{margin-left:4px;padding:4px 7px;border-radius:5px;font-size:12px;cursor:pointer;border:1px solid #3d6bff;background:#2b3f8f;color:#dfe7ff}
+  .rmcancel{border-color:#3a4050;background:#222632;color:#aab2c4}
+  .cell2{font-size:11px;color:#8b93a7;margin-top:1px}
+  td.online-info{line-height:1.45}
   .events{margin-top:18px}
   .ev{font-size:12px;color:#aab2c4;padding:2px 0}
   .tag{display:inline-block;padding:0 6px;border-radius:4px;margin-right:6px}
@@ -1253,7 +1257,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="card">最近采样<b id="lastpoll" style="font-size:14px">-</b></div>
   </div>
   <div class="tablewrap">
-  <table><thead><tr><th>好友</th><th>备注</th><th>状态</th><th>已在线</th><th>在线起始</th><th>最近活跃</th></tr></thead>
+  <table><thead><tr><th>好友</th><th>状态</th><th>在线情况</th></tr></thead>
   <tbody id="rows"></tbody></table>
   </div>
   <div class="events"><h3 style="font-size:14px;margin:0 0 6px">最近上下线</h3><div id="events"></div></div>
@@ -1299,30 +1303,40 @@ function fmtAgo(sec){
   const d = Math.floor(h / 24), hh = h % 24;
   return d + ' 天' + (hh ? ' ' + hh + ' 小时' : '') + '前';
 }
-const drafts = {};   // sec_uid -> 输入框里未保存的备注草稿
+const PENCIL = '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>';
+let editingSec = null;
+function cancelEdit(){ editingSec = null; tick(); }
+function startEdit(btn){
+  const sec = btn.dataset.sec;
+  const cell = btn.closest('td');
+  const remark = btn.dataset.remark || '';
+  editingSec = sec;
+  cell.innerHTML = `<input class="rmedit" id="rmedit-input" value="${esc(remark)}" placeholder="备注（留空显示原昵称）" maxlength="40"><button class="rmsave" data-sec="${sec}" onclick="saveRemark(this)">保存</button><button class="rmcancel" onclick="cancelEdit()">取消</button>`;
+  const inp = cell.querySelector('input');
+  inp.focus(); inp.select();
+  inp.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); saveRemark(cell.querySelector('.rmsave')); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); cancelEdit(); }
+  });
+}
 async function saveRemark(btn){
-  const cell = btn.closest('.rmcell');
+  const cell = btn.closest('td');
   const inp = cell.querySelector('input');
   const sec = btn.dataset.sec;
+  const val = inp.value.trim();
   btn.disabled = true;
   try {
     const r = await fetch('/api/remark', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({sec_uid: sec, remark: inp.value.trim()})
+      body: JSON.stringify({sec_uid: sec, remark: val})
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok || !j.ok) { alert(j.error || ('保存失败 HTTP ' + r.status)); }
-    else { delete drafts[sec]; await tick(); }
-  } catch (e) { alert('保存失败：' + e); }
-  btn.disabled = false;
+    if (!r.ok || !j.ok) { alert(j.error || ('保存失败 HTTP ' + r.status)); btn.disabled = false; return; }
+    editingSec = null;
+    await tick();
+  } catch (e) { alert('保存失败：' + e); btn.disabled = false; }
 }
-document.addEventListener('input', ev => {
-  const el = ev.target;
-  if (el && el.classList && el.classList.contains('rmin')) {
-    drafts[el.dataset.sec] = el.value;
-  }
-});
 async function toggleStar(btn){
   const sec = btn.dataset.sec;
   const want = btn.dataset.starred !== '1';
@@ -1368,32 +1382,31 @@ async function tick(){
     document.getElementById('total').textContent = d.total;
     document.getElementById('lastpoll').textContent = d.last_poll_text || '-';
     document.getElementById('err').textContent = d.error ? ('错误：' + d.error) : '';
-    // 正在输入备注时不要重绘表格，避免打断输入
+    // 正在编辑备注时不要重绘表格，避免打断输入
     const ae = document.activeElement;
-    const editing = !!(ae && ae.tagName === 'INPUT');
+    const editing = !!editingSec || !!(ae && ae.tagName === 'INPUT');
     if (!editing) {
       document.getElementById('rows').innerHTML = (d.users || []).map(u => {
         const sec = esc(u.sec_uid || '');
         const online = !!u.online;
+        const starred = !!u.starred;
         const status = online
           ? '<span class="dot on"></span><span class="on-text">在线</span>'
           : '<span class="dot"></span><span class="off-text">离线</span>';
-        const dur = (online && u.online_seconds != null)
-          ? '<span class="dur">' + esc(fmtDur(u.online_seconds)) + '</span>'
-          : '—';
-        const sinceTxt = u.since_ts ? fmtDateTime(u.since_ts) : '—';
-        const laTxt = u.last_active_ts
-          ? (fmtDateTime(u.last_active_ts) + (u.last_active_age != null ? '（' + fmtAgo(u.last_active_age) + '）' : ''))
-          : '未知';
-        const rval = (drafts[u.sec_uid] !== undefined) ? drafts[u.sec_uid] : (u.remark || '');
-        const starred = !!u.starred;
+        const display = u.name || u.nickname || '';
+        const titleAttr = u.remark ? ` title="原昵称：${esc(u.nickname || '')}"` : '';
+        let info;
+        if (online) {
+          info = `<span class="dur">已在线 ${esc(fmtDur(u.online_seconds || 0))}</span><div class="cell2">${esc(fmtDateTime(u.since_ts))} 上线</div>`;
+        } else if (u.last_active_ts) {
+          info = `<span class="off-text">${esc(fmtAgo(u.last_active_age))}</span><div class="cell2">最近活跃 ${esc(fmtDateTime(u.last_active_ts))}</div>`;
+        } else {
+          info = '<span class="off-text">未知</span>';
+        }
         return `<tr class="${starred ? 'starred' : ''}">
-          <td><button class="starbtn ${starred ? 'on' : ''}" data-sec="${sec}" data-starred="${starred ? '1' : '0'}" onclick="toggleStar(this)" title="${starred ? '取消特别关注' : '特别关注'}">${starred ? '★' : '☆'}</button>${esc(u.nickname || u.name || '')}</td>
-          <td class="rmcell"><input class="rmin" data-sec="${sec}" value="${esc(rval)}" placeholder="备注" maxlength="40"><button class="rmbtn" data-sec="${sec}" onclick="saveRemark(this)">保存</button></td>
+          <td class="nmcell"><button class="starbtn ${starred ? 'on' : ''}" data-sec="${sec}" data-starred="${starred ? '1' : '0'}" onclick="toggleStar(this)" title="${starred ? '取消特别关注' : '特别关注'}">${starred ? '★' : '☆'}</button><span class="nmtext"${titleAttr}>${esc(display)}</span><button class="editbtn" data-sec="${sec}" data-remark="${esc(u.remark || '')}" onclick="startEdit(this)" title="编辑备注">${PENCIL}</button></td>
           <td>${status}</td>
-          <td>${dur}</td>
-          <td>${esc(sinceTxt)}</td>
-          <td>${esc(laTxt)}</td></tr>`;
+          <td class="online-info">${info}</td></tr>`;
       }).join('');
     }
     document.getElementById('events').innerHTML = (d.events || []).map(e => {
