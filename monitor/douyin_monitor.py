@@ -51,6 +51,8 @@ STATE_PATH = DATA / "state.json"
 CSV_PATH = DATA / "DouyinOnline.csv"
 DB_PATH = DATA / "monitor.db"
 DASHBOARD_PATH = DATA / "dashboard.json"
+ASSETS_DIR = ROOT / "assets"
+ICON_PATHS = ("/apple-touch-icon.png", "/icon-192.png", "/icon-512.png")
 
 BJT = timezone(timedelta(hours=8))
 UA = (
@@ -1241,6 +1243,14 @@ def build_dashboard(state, cfg):
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>抖音在线监控</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<meta name="theme-color" content="#14161b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="在线监控">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <style>
   :root{color-scheme:dark}
   body{margin:0;background:#14161b;color:#e8eaef;font:14px/1.6 "Microsoft YaHei",system-ui,sans-serif}
@@ -1470,6 +1480,29 @@ tick(); setInterval(tick, 15000);
 </script></body></html>"""
 
 
+WEBMANIFEST = json.dumps(
+    {
+        "id": "/",
+        "name": "抖音在线监控",
+        "short_name": "在线监控",
+        "description": "抖音好友在线状态监控看板",
+        "lang": "zh-CN",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "orientation": "any",
+        "background_color": "#14161b",
+        "theme_color": "#14161b",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any"},
+        ],
+    },
+    ensure_ascii=False,
+    indent=2,
+)
+
 DASH_PASSWORD = ""
 DASH_TOKEN = ""
 _CONFIG_LOCK = threading.Lock()
@@ -1502,6 +1535,17 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/manifest.webmanifest":
+            self._send(200, WEBMANIFEST, "application/manifest+json; charset=utf-8")
+            return
+        if path in ICON_PATHS:
+            fp = ASSETS_DIR / path.lstrip("/")
+            if fp.is_file():
+                self._send(200, fp.read_bytes(), "image/png")
+            else:
+                self.send_response(404)
+                self.end_headers()
+            return
         if path.startswith("/api/state"):
             if not self._authorized():
                 self._send(401, '{"error":"unauthorized"}', "application/json; charset=utf-8")
@@ -1568,6 +1612,14 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 LOGIN_HTML = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>抖音在线监控 · 登录</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<meta name="theme-color" content="#14161b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="在线监控">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <style>
   :root{color-scheme:dark}
   body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;

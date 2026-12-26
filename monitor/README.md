@@ -101,6 +101,14 @@ python douyin_monitor.py run
 - 保存后：配置写入 `config.json`，**下一轮采样（≤60 秒）生效**（轮询进程每轮都会重新读配置）；连续保存不会互相覆盖（config 写入有锁）
 - 编辑备注时，15 秒自动刷新会暂停重绘表格，不会打断输入
 
+### iPad / iPhone 添加到主屏幕（独立 Web App 模式）
+
+- 看板已带 Web App Manifest（`/manifest.webmanifest`，`display: standalone`）和 iOS 图标（`/apple-touch-icon.png`、`/icon-192.png`、`/icon-512.png`，源文件在 `assets/`）
+- 用法：用 **Safari** 打开 `http://<本机局域网IP>:18990/` → 等页面加载完 → 点分享 → 「添加到主屏幕」→ 名称显示「在线监控」，图标是绿色「在」+ 金色星标；从主屏幕启动时没有 Safari 地址栏，是独立窗口
+- 之前加过的书签图标先删掉；Safari 里关掉页面重新打开再添加（iOS 会缓存 manifest 和图标）。必须用 Safari（Chrome/Edge 的分享菜单不走这套 manifest 安装）
+- 独立窗口第一次打开仍需登录；Cookie 存在 Web App 自己的容器里，24 小时后重新登录
+- 这些只在 `<head>` 里加标签，桌面/普通浏览器里的看板样式不变
+
 ## 在线判定规则（防闪断）
 
 抖音的 `last_active_time` 大约每 4 分钟刷新一次。用一段 **1 小时 44 分钟的连续在线实测**（27 次命中）来看：
