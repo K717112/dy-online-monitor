@@ -1098,6 +1098,35 @@ def poll_once(cfg, state, friends_cache):
     return users
 
 
+def today_sessions_summary(now=None):
+    """返回 {sec_uid: (今日上线次数, 今日累计在线秒数)}，按北京时间今天 00:00 起算。
+    上线次数 = 今天开始的在线时段数；时长按与今天的重叠部分累加（进行中的时段算到 now）。"""
+    now_ts = int(now if now is not None else time.time())
+    d = datetime.fromtimestamp(now_ts, BJT)
+    day_start = int(datetime(d.year, d.month, d.day, tzinfo=BJT).timestamp())
+    out = {}
+    try:
+        con = db_connect()
+        rows = con.execute(
+            "SELECT sec_uid, start_ts, end_ts, ongoing FROM sessions "
+            "WHERE (ongoing=1 OR end_ts > ?) AND start_ts < ?",
+            (day_start, now_ts),
+        ).fetchall()
+        con.close()
+    except Exception:
+        return out
+    for sec, st, en, ong in rows:
+        st = int(st)
+        en = int(en)
+        rec = out.setdefault(sec, [0, 0])
+        if day_start <= st < now_ts:
+            rec[0] += 1
+        end_eff = now_ts if ong else min(en, now_ts)
+        if end_eff > day_start:
+            rec[1] += max(0, end_eff - max(st, day_start))
+    return {k: (v[0], v[1]) for k, v in out.items()}
+
+
 def build_dashboard(state, cfg):
     users = list(state.get("users", {}).values())
     starred = {str(x) for x in (cfg.get("starred") or []) if isinstance(x, str) and x}
@@ -1113,6 +1142,7 @@ def build_dashboard(state, cfg):
         return datetime.fromtimestamp(ts, BJT).strftime("%m-%d %H:%M:%S")
     now = int(time.time())
     out = []
+    today = today_sessions_summary(now)
     for u in users:
         lat = u.get("last_active") or 0
         age = (now - int(lat)) if lat else None
@@ -1133,6 +1163,8 @@ def build_dashboard(state, cfg):
                 "last_active": fmt_ts(lat) if lat else "未知",
                 "last_active_ts": int(lat) if lat else 0,
                 "last_active_age": int(age) if age is not None else None,
+                "today_count": today.get(sec, (0, 0))[0],
+                "today_seconds": today.get(sec, (0, 0))[1],
             }
         )
 
@@ -1220,7 +1252,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .card b{font-size:20px}
   .err{color:#ff9aa8;margin:6px 0}
   .tablewrap{overflow-x:auto}
-  table{width:100%;border-collapse:collapse;margin-top:8px;min-width:620px}
+  table{width:100%;border-collapse:collapse;margin-top:8px;min-width:680px}
   th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #262b36;font-size:13px;white-space:nowrap}
   th{color:#8b93a7;font-weight:normal}
   .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#555}
@@ -1236,6 +1268,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   .rmcancel{border-color:#3a4050;background:#222632;color:#aab2c4}
   .cell2{font-size:11px;color:#8b93a7;margin-top:1px}
   td.online-info{line-height:1.45}
+  td.nmcell{max-width:210px}
+  .nmtext{display:inline-block;max-width:132px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+  td.today-info{line-height:1.45}
+  tbody tr:hover td{background:#1b1f28}
+  tbody tr.starred:hover td{background:rgba(255,212,121,.09)}
   .events{margin-top:18px}
   .ev{font-size:12px;color:#aab2c4;padding:2px 0}
   .tag{display:inline-block;padding:0 6px;border-radius:4px;margin-right:6px}
@@ -1262,7 +1299,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="card">最近采样<b id="lastpoll" style="font-size:14px">-</b></div>
   </div>
   <div class="tablewrap">
-  <table><thead><tr><th>好友</th><th>状态</th><th>在线情况</th></tr></thead>
+  <table><thead><tr><th>好友</th><th>状态</th><th>在线情况</th><th>今日在线</th></tr></thead>
   <tbody id="rows"></tbody></table>
   </div>
   <div class="events"><h3 style="font-size:14px;margin:0 0 6px">最近上下线</h3><div id="events"></div></div>
@@ -1399,7 +1436,8 @@ async function tick(){
           ? '<span class="dot on"></span><span class="on-text">在线</span>'
           : '<span class="dot"></span><span class="off-text">离线</span>';
         const display = u.name || u.nickname || '';
-        const titleAttr = u.remark ? ` title="原昵称：${esc(u.nickname || '')}"` : '';
+        let tip = display;
+        if (u.remark && u.nickname && u.nickname !== display) tip += `（原昵称：${u.nickname}）`;
         let info;
         if (online) {
           info = `<span class="dur">已在线 ${esc(fmtDur(u.online_seconds || 0))}</span><div class="cell2">${esc(fmtDateTime(u.since_ts))} 上线</div>`;
@@ -1408,10 +1446,15 @@ async function tick(){
         } else {
           info = '<span class="off-text">未知</span>';
         }
+        const tCnt = u.today_count || 0, tSec = u.today_seconds || 0;
+        const todayTxt = (!tCnt && !tSec)
+          ? '<span class="off-text">—</span>'
+          : (tCnt + ' 次' + (tSec > 0 ? ' · ' + esc(fmtDur(tSec)) : ''));
         return `<tr class="${starred ? 'starred' : ''}">
-          <td class="nmcell"><button class="starbtn ${starred ? 'on' : ''}" data-sec="${sec}" data-starred="${starred ? '1' : '0'}" onclick="toggleStar(this)" title="${starred ? '取消特别关注' : '特别关注'}">${starred ? '★' : '☆'}</button><span class="nmtext"${titleAttr}>${esc(display)}</span><button class="editbtn" data-sec="${sec}" data-remark="${esc(u.remark || '')}" onclick="startEdit(this)" title="编辑备注">${PENCIL}</button></td>
+          <td class="nmcell"><button class="starbtn ${starred ? 'on' : ''}" data-sec="${sec}" data-starred="${starred ? '1' : '0'}" onclick="toggleStar(this)" title="${starred ? '取消特别关注' : '特别关注'}">${starred ? '★' : '☆'}</button><span class="nmtext" title="${esc(tip)}">${esc(display)}</span><button class="editbtn" data-sec="${sec}" data-remark="${esc(u.remark || '')}" onclick="startEdit(this)" title="编辑备注">${PENCIL}</button></td>
           <td>${status}</td>
-          <td class="online-info">${info}</td></tr>`;
+          <td class="online-info">${info}</td>
+          <td class="today-info">${todayTxt}</td></tr>`;
       }).join('');
     }
     document.getElementById('events').innerHTML = (d.events || []).map(e => {
