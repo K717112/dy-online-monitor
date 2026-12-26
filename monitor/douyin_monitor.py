@@ -1126,6 +1126,7 @@ def build_dashboard(state, cfg):
                 "since_ts": int(since) if since else 0,
                 "online_seconds": max(0, now - int(since)) if online and since else None,
                 "last_active": fmt_ts(lat) if lat else "未知",
+                "last_active_ts": int(lat) if lat else 0,
                 "last_active_age": int(age) if age is not None else None,
             }
         )
@@ -1269,10 +1270,34 @@ function fmtDur(sec){
   const d = Math.floor(h / 24), hh = h % 24;
   return d + ' 天' + (hh ? ' ' + hh + ' 小时' : '');
 }
-function fmtAge(sec){
+function pad2(n){ return String(n).padStart(2, '0'); }
+function bjtParts(ts){
+  const d = new Date(ts * 1000 + 480 * 60000);
+  return {
+    date: d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()),
+    time: pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ':' + pad2(d.getUTCSeconds())
+  };
+}
+function dayPrefix(dateStr){
+  if (dateStr === bjtDateStr(0)) return '今天';
+  if (dateStr === bjtDateStr(1)) return '昨天';
+  return dateStr;
+}
+function fmtDateTime(ts){
+  if (!ts) return '—';
+  const p = bjtParts(ts);
+  return dayPrefix(p.date) + ' ' + p.time;
+}
+function fmtAgo(sec){
   if (sec == null) return '';
-  if (sec < 60) return '刚刚';
-  return fmtDur(sec) + '前';
+  sec = Math.max(0, Math.floor(sec));
+  if (sec < 60) return '不到 1 分钟前';
+  const m = Math.floor(sec / 60);
+  if (m < 60) return m + ' 分钟前';
+  const h = Math.floor(m / 60), mm = m % 60;
+  if (h < 24) return h + ' 小时' + (mm ? ' ' + mm + ' 分钟' : '') + '前';
+  const d = Math.floor(h / 24), hh = h % 24;
+  return d + ' 天' + (hh ? ' ' + hh + ' 小时' : '') + '前';
 }
 const drafts = {};   // sec_uid -> 输入框里未保存的备注草稿
 async function saveRemark(btn){
@@ -1323,18 +1348,8 @@ function fmtEventTime(e){
   if (!e.ts) return e.time || '';
   const age = Math.max(0, Math.floor(Date.now() / 1000 - e.ts));
   if (age >= 86400) return (e.time || '').slice(0, 16);   // 超过一天：YYYY-MM-DD HH:MM
-  const dateStr = (e.time || '').slice(0, 10);
-  const hm = (e.time || '').slice(11, 16);
-  const dayLabel = (dateStr === bjtDateStr(0)) ? '今天' : ((dateStr === bjtDateStr(1)) ? '昨天' : dateStr);
-  const m = Math.floor(age / 60);
-  let rel;
-  if (m < 1) rel = '不到 1 分钟之前';
-  else if (m < 60) rel = m + ' 分钟之前';
-  else {
-    const h = Math.floor(m / 60), mm = m % 60;
-    rel = h + ' 小时' + (mm ? ' ' + mm + ' 分钟' : '') + '之前';
-  }
-  return rel + '（' + dayLabel + ' ' + hm + '）';
+  const p = bjtParts(e.ts);
+  return fmtAgo(age) + '（' + dayPrefix(p.date) + ' ' + p.time + '）';
 }
 function fmtSession(dur){
   dur = Math.max(0, Math.round(dur || 0));
@@ -1366,7 +1381,10 @@ async function tick(){
         const dur = (online && u.online_seconds != null)
           ? '<span class="dur">' + esc(fmtDur(u.online_seconds)) + '</span>'
           : '—';
-        const age = (u.last_active_age != null) ? '（' + esc(fmtAge(u.last_active_age)) + '）' : '';
+        const sinceTxt = u.since_ts ? fmtDateTime(u.since_ts) : '—';
+        const laTxt = u.last_active_ts
+          ? (fmtDateTime(u.last_active_ts) + (u.last_active_age != null ? '（' + fmtAgo(u.last_active_age) + '）' : ''))
+          : '未知';
         const rval = (drafts[u.sec_uid] !== undefined) ? drafts[u.sec_uid] : (u.remark || '');
         const starred = !!u.starred;
         return `<tr class="${starred ? 'starred' : ''}">
@@ -1374,8 +1392,8 @@ async function tick(){
           <td class="rmcell"><input class="rmin" data-sec="${sec}" value="${esc(rval)}" placeholder="备注" maxlength="40"><button class="rmbtn" data-sec="${sec}" onclick="saveRemark(this)">保存</button></td>
           <td>${status}</td>
           <td>${dur}</td>
-          <td>${esc(u.since || '—')}</td>
-          <td>${esc(u.last_active)}${age}</td></tr>`;
+          <td>${esc(sinceTxt)}</td>
+          <td>${esc(laTxt)}</td></tr>`;
       }).join('');
     }
     document.getElementById('events').innerHTML = (d.events || []).map(e => {
