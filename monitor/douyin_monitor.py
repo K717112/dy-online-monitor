@@ -1101,7 +1101,12 @@ def poll_once(cfg, state, friends_cache):
 def build_dashboard(state, cfg):
     users = list(state.get("users", {}).values())
     starred = {str(x) for x in (cfg.get("starred") or []) if isinstance(x, str) and x}
-    users.sort(key=lambda u: (not u.get("online"), not ((u.get("sec_uid") or "") in starred), (u.get("name") or "").lower()))
+    def _sort_key(u):
+        online = bool(u.get("online"))
+        sec = u.get("sec_uid") or ""
+        has_data = bool(u.get("last_active")) or (online and bool(u.get("since")))
+        return (not online, not (sec in starred), not has_data, (u.get("name") or "").lower())
+    users.sort(key=_sort_key)
     def fmt_ts(ts):
         if not ts:
             return "—"
