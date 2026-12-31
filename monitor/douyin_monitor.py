@@ -1100,19 +1100,18 @@ def poll_once(cfg, state, friends_cache):
     return users
 
 
-def today_sessions_summary(now=None):
-    """返回 {sec_uid: (今日上线次数, 今日累计在线秒数)}，按北京时间今天 00:00 起算。
-    上线次数 = 今天开始的在线时段数；时长按与今天的重叠部分累加（进行中的时段算到 now）。"""
+def recent_sessions_summary(now=None):
+    """返回 {sec_uid: {"count", "seconds", "sessions":[{start_ts,end_ts,duration,ongoing}]}}。
+    窗口为最近 24 小时 [now-86400, now]：统计与窗口有重叠的在线时段，进行中的算到 now。"""
     now_ts = int(now if now is not None else time.time())
-    d = datetime.fromtimestamp(now_ts, BJT)
-    day_start = int(datetime(d.year, d.month, d.day, tzinfo=BJT).timestamp())
+    start = now_ts - 86400
     out = {}
     try:
         con = db_connect()
         rows = con.execute(
             "SELECT sec_uid, start_ts, end_ts, ongoing FROM sessions "
-            "WHERE (ongoing=1 OR end_ts > ?) AND start_ts < ?",
-            (day_start, now_ts),
+            "WHERE (ongoing=1 OR end_ts > ?) AND start_ts < ? ORDER BY start_ts",
+            (start, now_ts),
         ).fetchall()
         con.close()
     except Exception:
@@ -1120,13 +1119,19 @@ def today_sessions_summary(now=None):
     for sec, st, en, ong in rows:
         st = int(st)
         en = int(en)
-        rec = out.setdefault(sec, [0, 0])
-        if day_start <= st < now_ts:
-            rec[0] += 1
-        end_eff = now_ts if ong else min(en, now_ts)
-        if end_eff > day_start:
-            rec[1] += max(0, end_eff - max(st, day_start))
-    return {k: (v[0], v[1]) for k, v in out.items()}
+        a_ = max(st, start)
+        b_ = now_ts if ong else min(en, now_ts)
+        if b_ <= a_:
+            continue
+        rec = out.setdefault(sec, {"sessions": []})
+        rec["sessions"].append(
+            {"start_ts": a_, "end_ts": b_, "duration": b_ - a_, "ongoing": bool(ong)}
+        )
+    for sec, rec in out.items():
+        rec["sessions"].sort(key=lambda x: x["start_ts"], reverse=True)
+        rec["count"] = len(rec["sessions"])
+        rec["seconds"] = sum(x["duration"] for x in rec["sessions"])
+    return out
 
 
 def build_dashboard(state, cfg):
@@ -1144,7 +1149,7 @@ def build_dashboard(state, cfg):
         return datetime.fromtimestamp(ts, BJT).strftime("%m-%d %H:%M:%S")
     now = int(time.time())
     out = []
-    today = today_sessions_summary(now)
+    recent = recent_sessions_summary(now)
     for u in users:
         lat = u.get("last_active") or 0
         age = (now - int(lat)) if lat else None
@@ -1165,8 +1170,9 @@ def build_dashboard(state, cfg):
                 "last_active": fmt_ts(lat) if lat else "未知",
                 "last_active_ts": int(lat) if lat else 0,
                 "last_active_age": int(age) if age is not None else None,
-                "today_count": today.get(sec, (0, 0))[0],
-                "today_seconds": today.get(sec, (0, 0))[1],
+                "recent_count": (recent.get(sec) or {}).get("count", 0),
+                "recent_seconds": (recent.get(sec) or {}).get("seconds", 0),
+                "recent_sessions": (recent.get(sec) or {}).get("sessions", []),
             }
         )
 
@@ -1280,7 +1286,24 @@ DASHBOARD_HTML = r"""<!doctype html>
   td.online-info{line-height:1.45}
   td.nmcell{max-width:210px}
   .nmtext{display:inline-block;max-width:132px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
-  td.today-info{line-height:1.45}
+  td.r24-info{line-height:1.45;cursor:pointer;border-radius:6px}
+  td.r24-info:hover{background:#1b1f28}
+  .r24-dur{font-weight:600;color:#e8eaef}
+  .r24-count{font-size:11px;color:#8b93a7;margin-top:1px}
+  .r24-more{color:#6f8cff;margin-left:4px}
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:99;padding:16px}
+  .modal.show{display:flex}
+  .modal-box{width:100%;max-width:460px;max-height:78vh;overflow:auto;background:#1b1e25;border:1px solid #2f3542;border-radius:12px;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.5)}
+  .modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:4px}
+  .modal-head b{font-size:15px}
+  .modal-close{background:none;border:none;color:#8b93a7;font-size:16px;cursor:pointer;padding:2px 6px;border-radius:5px}
+  .modal-close:hover{color:#e8eaef;background:#2b303c}
+  .modal-sub{font-size:12px;color:#8b93a7;margin-bottom:10px}
+  .msess{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #262b36;font-size:12.5px}
+  .msess:last-child{border-bottom:none}
+  .msess .mt{color:#dfe6f5}
+  .msess .md{color:#8b93a7;white-space:nowrap}
+  .msess.ongoing .mt{color:#3ddc84}
   tbody tr:hover td{background:#1b1f28}
   tbody tr.starred:hover td{background:rgba(255,212,121,.09)}
   .events{margin-top:18px}
@@ -1309,10 +1332,17 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="card">最近采样<b id="lastpoll" style="font-size:14px">-</b></div>
   </div>
   <div class="tablewrap">
-  <table><thead><tr><th>好友</th><th>状态</th><th>在线情况</th><th>今日在线</th></tr></thead>
+  <table><thead><tr><th>好友</th><th>状态</th><th>在线情况</th><th>近24小时</th></tr></thead>
   <tbody id="rows"></tbody></table>
   </div>
   <div class="events"><h3 style="font-size:14px;margin:0 0 6px">最近上下线</h3><div id="events"></div></div>
+  <div class="modal" id="modal" onclick="if(event.target===this) closeModal()">
+    <div class="modal-box">
+      <div class="modal-head"><b id="modal-title">近24小时在线明细</b><button class="modal-close" onclick="closeModal()">✕</button></div>
+      <div class="modal-sub" id="modal-sub"></div>
+      <div id="modal-list"></div>
+    </div>
+  </div>
 </div>
 <script>
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -1357,6 +1387,7 @@ function fmtAgo(sec){
 }
 const PENCIL = '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>';
 let editingSec = null;
+let lastState = null;
 function cancelEdit(){ editingSec = null; tick(); }
 function startEdit(btn){
   const sec = btn.dataset.sec;
@@ -1417,6 +1448,20 @@ function fmtEventTime(e){
   const p = bjtParts(e.ts);
   return fmtAgo(age) + '（' + dayPrefix(p.date) + ' ' + p.time + '）';
 }
+function openRecent(sec){
+  if (!lastState) return;
+  const u = (lastState.users || []).find(x => x.sec_uid === sec);
+  if (!u) return;
+  document.getElementById('modal-title').textContent = (u.name || u.nickname || '') + ' · 近24小时在线明细';
+  document.getElementById('modal-sub').textContent = '共 ' + (u.recent_count || 0) + ' 次 · 累计 ' + fmtDur(u.recent_seconds || 0);
+  const list = u.recent_sessions || [];
+  document.getElementById('modal-list').innerHTML = list.length ? list.map(s =>
+    `<div class="msess${s.ongoing ? ' ongoing' : ''}"><span class="mt">${esc(fmtDateTime(s.start_ts))} - ${s.ongoing ? '至今' : esc(fmtDateTime(s.end_ts))}</span><span class="md">${esc(fmtDur(s.duration))}</span></div>`
+  ).join('') : '<div class="modal-sub">近24小时内没有在线记录</div>';
+  document.getElementById('modal').classList.add('show');
+}
+function closeModal(){ document.getElementById('modal').classList.remove('show'); }
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeModal(); });
 function fmtSession(dur){
   dur = Math.max(0, Math.round(dur || 0));
   if (dur < 60) return '本次共计上线 ' + dur + ' 秒';
@@ -1430,6 +1475,7 @@ async function tick(){
     const r = await fetch('/api/state', {cache:'no-store'});
     if (r.status === 401) { location.href = '/'; return; }
     const d = await r.json();
+    lastState = d;
     document.getElementById('online').textContent = d.online_count;
     document.getElementById('total').textContent = d.total;
     document.getElementById('lastpoll').textContent = d.last_poll_text || '-';
@@ -1456,15 +1502,15 @@ async function tick(){
         } else {
           info = '<span class="off-text">未知</span>';
         }
-        const tCnt = u.today_count || 0, tSec = u.today_seconds || 0;
-        const todayTxt = (!tCnt && !tSec)
-          ? '<span class="off-text">—</span>'
-          : (tCnt + ' 次' + (tSec > 0 ? ' · ' + esc(fmtDur(tSec)) : ''));
+        const rCnt = u.recent_count || 0, rSec = u.recent_seconds || 0;
+        const recentTxt = (rCnt || rSec)
+          ? `<span class="r24-dur">${esc(fmtDur(rSec))}</span><div class="r24-count">${rCnt} 次<span class="r24-more">详情 ›</span></div>`
+          : '<span class="off-text">—</span><div class="r24-count">0 次</div>';
         return `<tr class="${starred ? 'starred' : ''}">
           <td class="nmcell"><button class="starbtn ${starred ? 'on' : ''}" data-sec="${sec}" data-starred="${starred ? '1' : '0'}" onclick="toggleStar(this)" title="${starred ? '取消特别关注' : '特别关注'}">${starred ? '★' : '☆'}</button><span class="nmtext" title="${esc(tip)}">${esc(display)}</span><button class="editbtn" data-sec="${sec}" data-remark="${esc(u.remark || '')}" onclick="startEdit(this)" title="编辑备注">${PENCIL}</button></td>
           <td>${status}</td>
           <td class="online-info">${info}</td>
-          <td class="today-info">${todayTxt}</td></tr>`;
+          <td class="r24-info" data-sec="${sec}" onclick="openRecent(this.dataset.sec)" title="点击查看近24小时在线明细">${recentTxt}</td></tr>`;
       }).join('');
     }
     document.getElementById('events').innerHTML = (d.events || []).map(e => {
