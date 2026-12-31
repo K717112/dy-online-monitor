@@ -1233,6 +1233,7 @@ def build_dashboard(state, cfg):
 
     return {
         "updated_at": now_bjt_text(),
+        "now_ts": now,
         "last_poll_text": state.get("last_poll_text", ""),
         "error": state.get("error", "") or state.get("friends_error", ""),
         "online_count": sum(1 for u in users if u.get("online")),
@@ -1299,6 +1300,17 @@ DASHBOARD_HTML = r"""<!doctype html>
   .modal-close{background:none;border:none;color:#8b93a7;font-size:16px;cursor:pointer;padding:2px 6px;border-radius:5px}
   .modal-close:hover{color:#e8eaef;background:#2b303c}
   .modal-sub{font-size:12px;color:#8b93a7;margin-bottom:10px}
+  .tl-wrap{margin:8px 0 12px}
+  .tl-bar{display:flex;gap:2px;height:30px}
+  .tl-seg{flex:1;border-radius:2px;cursor:pointer;min-width:2px}
+  .tl-seg:hover{outline:1px solid #e8eaef;outline-offset:1px}
+  .tl-axis{display:flex;justify-content:space-between;font-size:10px;color:#6c7387;margin-top:4px}
+  .tl-legend{display:flex;align-items:center;gap:12px;font-size:11px;color:#8b93a7;margin-top:6px}
+  .tl-legend .sw{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:middle}
+  .tl-legend .sw.on{background:#3ddc84}
+  .tl-legend .sw.off{background:#2a2f3a}
+  .tl-hint{margin-left:auto;color:#6f8cff;text-align:right}
+  .sess-title{font-size:11px;color:#6c7387;margin:8px 0 2px}
   .msess{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #262b36;font-size:12.5px}
   .msess:last-child{border-bottom:none}
   .msess .mt{color:#dfe6f5}
@@ -1340,6 +1352,12 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="modal-box">
       <div class="modal-head"><b id="modal-title">近24小时在线明细</b><button class="modal-close" onclick="closeModal()">✕</button></div>
       <div class="modal-sub" id="modal-sub"></div>
+      <div class="tl-wrap">
+        <div class="tl-bar" id="tl-bar"></div>
+        <div class="tl-axis"><span>24小时前</span><span>18小时前</span><span>12小时前</span><span>6小时前</span><span>现在</span></div>
+        <div class="tl-legend"><span><i class="sw on"></i>在线</span><span><i class="sw off"></i>离线</span><span class="tl-hint" id="tl-hint">点/悬停色块看时段</span></div>
+      </div>
+      <div class="sess-title">在线时段（最新在前）</div>
       <div id="modal-list"></div>
     </div>
   </div>
@@ -1448,13 +1466,46 @@ function fmtEventTime(e){
   const p = bjtParts(e.ts);
   return fmtAgo(age) + '（' + dayPrefix(p.date) + ' ' + p.time + '）';
 }
+function fmtDayHM(ts){
+  const p = bjtParts(ts);
+  return dayPrefix(p.date) + ' ' + p.time.slice(0, 5);
+}
 function openRecent(sec){
   if (!lastState) return;
   const u = (lastState.users || []).find(x => x.sec_uid === sec);
   if (!u) return;
-  document.getElementById('modal-title').textContent = (u.name || u.nickname || '') + ' · 近24小时在线明细';
-  document.getElementById('modal-sub').textContent = '共 ' + (u.recent_count || 0) + ' 次 · 累计 ' + fmtDur(u.recent_seconds || 0);
   const list = u.recent_sessions || [];
+  const cnt = u.recent_count || 0, secs = u.recent_seconds || 0;
+  document.getElementById('modal-title').textContent = (u.name || u.nickname || '') + ' · 近24小时在线明细';
+  document.getElementById('modal-sub').textContent = cnt
+    ? ('共 ' + cnt + ' 次 · 累计 ' + fmtDur(secs) + ' · 在线占比 ' + (secs / 86400 * 100).toFixed(1) + '%')
+    : '近24小时内没有在线记录';
+  // 24 小时时间轴：48 个 30 分钟色块（在线=绿，离线=深灰；部分在线按占比调透明度）
+  const end = lastState.now_ts || Math.floor(Date.now() / 1000);
+  const start = end - 86400;
+  const BUCKET = 1800, N = 48;
+  const bar = document.getElementById('tl-bar');
+  let html = '';
+  for (let i = 0; i < N; i++) {
+    const a = start + i * BUCKET, b = a + BUCKET;
+    let ov = 0;
+    for (const se of list) ov += Math.max(0, Math.min(se.end_ts, b) - Math.max(se.start_ts, a));
+    ov = Math.min(BUCKET, Math.max(0, ov));
+    const ratio = ov / BUCKET;
+    const bg = ov > 0 ? `rgba(61,220,132,${(0.35 + 0.65 * ratio).toFixed(2)})` : '#2a2f3a';
+    html += `<div class="tl-seg" style="background:${bg}" data-a="${a}" data-b="${b}" data-ov="${ov}"></div>`;
+  }
+  bar.innerHTML = html;
+  const hint = document.getElementById('tl-hint');
+  hint.textContent = '点/悬停色块看时段';
+  bar.querySelectorAll('.tl-seg').forEach(el => {
+    const a = +el.dataset.a, b = +el.dataset.b, ov = +el.dataset.ov;
+    const txt = fmtDayHM(a) + ' - ' + fmtDayHM(b) + ' · ' + (ov > 0 ? '在线 ' + fmtDur(ov) : '离线');
+    el.title = txt;
+    const show = () => { hint.textContent = txt; };
+    el.addEventListener('mouseenter', show);
+    el.addEventListener('click', show);
+  });
   document.getElementById('modal-list').innerHTML = list.length ? list.map(s =>
     `<div class="msess${s.ongoing ? ' ongoing' : ''}"><span class="mt">${esc(fmtDateTime(s.start_ts))} - ${s.ongoing ? '至今' : esc(fmtDateTime(s.end_ts))}</span><span class="md">${esc(fmtDur(s.duration))}</span></div>`
   ).join('') : '<div class="modal-sub">近24小时内没有在线记录</div>';
