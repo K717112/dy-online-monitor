@@ -1707,6 +1707,29 @@ tick(); setInterval(tick, 15000);
 </body></html>"""
 
 
+WEBMANIFEST = json.dumps(
+    {
+        "id": "/",
+        "name": "抖音在线监控",
+        "short_name": "在线监控",
+        "description": "抖音好友在线状态监控看板",
+        "lang": "zh-CN",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "orientation": "any",
+        "background_color": "#0f1115",
+        "theme_color": "#0f1115",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any"},
+        ],
+    },
+    ensure_ascii=False,
+    indent=2,
+)
+
 DASH_PASSWORD = ""
 DASH_TOKEN = ""
 _CONFIG_LOCK = threading.Lock()
