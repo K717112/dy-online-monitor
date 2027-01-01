@@ -7,5 +7,7 @@
   "use_auto_friends": true,
   "port": 18990,
   "targets": [],
-  "online_hold_seconds": 200
+  "online_hold_seconds": 200,
+  "starred": [],
+  "hidden": {}
 }
