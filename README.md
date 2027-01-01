@@ -44,6 +44,7 @@ python douyin_monitor.py run             # 长期运行 + 看板 http://127.0.0.
 
 - 在线口径 / 接口用法参考 [abduallahkhan981-ai/douyin-online-loon](https://github.com/abduallahkhan981-ai/douyin-online-loon) 与 [xxvcc/douyin-presence-monitor](https://github.com/xxvcc/douyin-presence-monitor)
 - 扩展版基于 [HardFault-s/DyOnlineRecoder](https://github.com/HardFault-s/DyOnlineRecoder)
+- 看板界面参考了 [Tabler](https://github.com/tabler/tabler)（深色仪表盘布局与中性色阶）、[Uptime Kuma](https://github.com/louislam/uptime-kuma)（近24小时状态时间轴）和 [Lucide](https://github.com/lucide-icons/lucide)（图标，1.5 描边）
 - 使用的是抖音网页内部接口 / DOM，非公开 API，随时可能因改版失效；仅供个人自用
 
 ## License

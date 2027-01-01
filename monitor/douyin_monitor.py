@@ -1248,122 +1248,201 @@ def build_dashboard(state, cfg):
 # 看板
 # --------------------------------------------------------------------------- #
 DASHBOARD_HTML = r"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>抖音在线监控</title>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>抖音在线监控</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
-<meta name="theme-color" content="#14161b">
+<meta name="theme-color" content="#0f1115">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="在线监控">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <style>
-  :root{color-scheme:dark}
-  body{margin:0;background:#14161b;color:#e8eaef;font:14px/1.6 "Microsoft YaHei",system-ui,sans-serif}
-  .wrap{max-width:980px;margin:0 auto;padding:20px 16px 40px}
-  h1{font-size:18px;margin:0 0 4px}
-  .sub{color:#8b93a7;font-size:12px}
-  .cards{display:flex;gap:10px;margin:14px 0}
-  .card{flex:1;background:#1b1e25;border:1px solid #2b303c;border-radius:8px;padding:10px 12px}
-  .card b{font-size:20px}
-  .err{color:#ff9aa8;margin:6px 0}
-  .tablewrap{overflow-x:auto}
-  table{width:100%;border-collapse:collapse;margin-top:8px;min-width:680px}
-  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #262b36;font-size:13px;white-space:nowrap}
-  th{color:#8b93a7;font-weight:normal}
-  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#555}
-  .dot.on{background:#3ddc84;box-shadow:0 0 6px #3ddc84}
-  .on-text{color:#3ddc84}
-  .off-text{color:#9aa3b5}
-  .dur{color:#ffd479}
-  .editbtn{background:none;border:none;color:#5c6478;cursor:pointer;padding:2px 4px;margin-left:2px;vertical-align:middle;line-height:1;border-radius:4px}
-  .editbtn:hover{color:#e8eaef;background:#2b303c}
-  .editbtn svg{display:block}
-  .rmedit{width:150px;box-sizing:border-box;padding:4px 6px;border-radius:5px;border:1px solid #4f7cff;background:#12141a;color:#e8eaef;font-size:12px;outline:none;vertical-align:middle}
-  .rmsave,.rmcancel{margin-left:4px;padding:4px 7px;border-radius:5px;font-size:12px;cursor:pointer;border:1px solid #3d6bff;background:#2b3f8f;color:#dfe7ff}
-  .rmcancel{border-color:#3a4050;background:#222632;color:#aab2c4}
-  .cell2{font-size:11px;color:#8b93a7;margin-top:1px}
-  td.online-info{line-height:1.45}
-  td.nmcell{max-width:210px}
-  .nmtext{display:inline-block;max-width:132px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
-  td.r24-info{line-height:1.45;cursor:pointer;border-radius:6px}
-  td.r24-info:hover{background:#1b1f28}
-  .r24-dur{font-weight:600;color:#e8eaef}
-  .r24-count{font-size:11px;color:#8b93a7;margin-top:1px}
-  .r24-more{color:#6f8cff;margin-left:4px}
-  .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:99;padding:16px}
+  :root{
+    color-scheme:dark;
+    --bg:#0f1115; --surface:#15181e; --surface-2:#1b1f27; --raised:#222733;
+    --line:rgba(232,237,246,.08); --line-strong:rgba(232,237,246,.16);
+    --text:#e8ebf1; --text-2:#a5adbb; --muted:#7a8394;
+    --green:#4cc38a; --amber:#e2b45f; --amber-soft:rgba(226,180,95,.10); --red:#e5484d;
+    --mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace;
+    --sans:"PingFang SC","Microsoft YaHei UI","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+  button,input{font:inherit;color:inherit}
+  .app{max-width:1240px;margin:0 auto;padding:24px 24px 48px;animation:enter .3s cubic-bezier(.22,1,.36,1) both}
+  @keyframes enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  @media (prefers-reduced-motion:reduce){.app{animation:none}}
+  .top{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;padding-bottom:20px;border-bottom:1px solid var(--line);margin-bottom:20px}
+  .brand{display:flex;align-items:center;gap:12px;min-width:0}
+  .brand img{width:36px;height:36px;border-radius:9px;display:block}
+  h1{font-size:18px;line-height:1.4;font-weight:600;margin:0}
+  .sub{font-size:12px;color:var(--muted);margin-top:2px}
+  .stats{display:flex;gap:32px;flex:none}
+  .stat{display:flex;flex-direction:column;gap:2px}
+  .stat-k{font-size:12px;color:var(--muted)}
+  .stat-v{font-size:22px;font-weight:600;line-height:1.2;color:var(--text)}
+  .stat-v .of{font-size:13px;font-weight:400;color:var(--muted);margin-left:2px}
+  .stat-v.small{font-size:13px;font-weight:400;color:var(--text-2);font-family:var(--mono);margin-top:4px}
+  .err{font-size:12px;color:var(--red);margin:0 0 12px}
+  .err:empty{display:none}
+  .panel{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  .panel + .panel{margin-top:20px}
+  .panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:14px 20px 12px;border-bottom:1px solid var(--line)}
+  .panel-head h2{font-size:14px;font-weight:500;margin:0;color:var(--text)}
+  .hint{font-size:12px;color:var(--muted)}
+  .table-wrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;min-width:720px}
+  th{font-size:12px;font-weight:400;color:var(--muted);text-align:left;padding:10px 20px;border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:10px 20px;border-bottom:1px solid var(--line);vertical-align:middle}
+  tbody tr:last-child td{border-bottom:0}
+  tbody tr{transition:background-color .14s cubic-bezier(.22,1,.36,1)}
+  tbody tr:hover{background:rgba(232,237,246,.025)}
+  tr.starred td:first-child{box-shadow:inset 2px 0 0 var(--amber)}
+  .nmcell{max-width:260px}
+  .person{display:flex;align-items:center;gap:4px;min-width:0}
+  .nmtext{display:inline-block;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);font-weight:500}
+  .iconbtn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;flex:none;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer;transition:color .14s,background-color .14s}
+  .iconbtn:hover{color:var(--text);background:var(--surface-2)}
+  .iconbtn svg{display:block}
+  .starbtn.on{color:var(--amber)}
+  .starbtn.on svg{fill:currentColor}
+  .editbtn{opacity:.55}
+  .person:hover .editbtn,.editbtn:focus-visible{opacity:1}
+  .ico{display:block;flex:none}
+  .rmedit{width:150px;height:30px;padding:0 8px;border:1px solid var(--line-strong);border-radius:6px;background:var(--surface-2);color:var(--text);font-size:12px;outline:none}
+  .rmedit::placeholder{color:var(--muted)}
+  .rmedit:focus{border-color:rgba(232,237,246,.35)}
+  .edit-actions{display:inline-flex;align-items:center;gap:2px;margin-left:4px}
+  .status{display:inline-flex;align-items:center;gap:7px;font-size:13px;white-space:nowrap}
+  .dot{width:7px;height:7px;border-radius:50%;background:#4b5262;flex:none}
+  .dot.on{background:var(--green)}
+  .status.on{color:var(--green)}
+  .status.off{color:var(--text-2)}
+  .info{display:flex;flex-direction:column;gap:2px;line-height:1.45}
+  .mainline{font-size:13px;color:var(--text);white-space:nowrap}
+  .mainline.dur{font-weight:500}
+  .subline{font-size:12px;color:var(--muted);white-space:nowrap}
+  .muted{color:var(--muted)}
+  .r24-cell{padding:0}
+  .r24{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:2px;width:100%;padding:10px 20px;border:0;background:transparent;text-align:left;cursor:pointer;line-height:1.45;transition:background-color .14s}
+  .r24:hover{background:rgba(232,237,246,.03)}
+  .r24 .subline{display:inline-flex;align-items:center;gap:4px}
+  .chev{color:var(--muted);margin-left:2px}
+  .events-pinned{padding:6px 4px 2px}
+  .events-scroll{max-height:420px;overflow-y:auto;padding:6px 8px 8px;scrollbar-width:thin;scrollbar-color:#333a47 transparent}
+  .ev{display:flex;align-items:baseline;gap:10px;padding:7px 12px;border-radius:6px;font-size:13px;line-height:1.55}
+  .ev:hover{background:rgba(232,237,246,.025)}
+  .ev-type{display:inline-flex;align-items:center;gap:6px;flex:0 0 54px;color:var(--text-2);font-size:12px}
+  .ev-type.on{color:var(--text-2)}
+  .ev-type .dot{width:6px;height:6px}
+  .ev-name{flex:0 0 168px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+  .ev-name.star{display:inline-flex;align-items:center;gap:5px}
+  .ev-name.star .ico{color:var(--amber);fill:currentColor}
+  .ev-time{flex:1;min-width:0;color:var(--muted);font-size:12px;white-space:nowrap}
+  .ev-time.mono{font-family:var(--mono)}
+  .ev-dur{flex:none;color:var(--muted);font-size:12px;white-space:nowrap}
+  .ev.pinned{background:var(--amber-soft);border:1px solid rgba(226,180,95,.22);border-left:2px solid var(--amber);border-radius:8px;padding:8px 12px;margin:4px 4px 6px}
+  .ev.pinned .ev-name{color:var(--text);font-weight:500}
+  .ev.pinned .ev-type{color:var(--amber)}
+  .events .empty{padding:18px 20px;color:var(--muted);font-size:12px}
+  .modal{position:fixed;inset:0;z-index:50;display:none;align-items:center;justify-content:center;padding:16px;background:rgba(7,9,12,.68)}
   .modal.show{display:flex}
-  .modal-box{width:100%;max-width:460px;max-height:78vh;overflow:auto;background:#1b1e25;border:1px solid #2f3542;border-radius:12px;padding:16px 18px;box-shadow:0 12px 40px rgba(0,0,0,.5)}
-  .modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:4px}
-  .modal-head b{font-size:15px}
-  .modal-close{background:none;border:none;color:#8b93a7;font-size:16px;cursor:pointer;padding:2px 6px;border-radius:5px}
-  .modal-close:hover{color:#e8eaef;background:#2b303c}
-  .modal-sub{font-size:12px;color:#8b93a7;margin-bottom:10px}
-  .tl-wrap{margin:8px 0 12px}
-  .tl-bar{display:flex;gap:2px;height:30px}
-  .tl-seg{flex:1;border-radius:2px;cursor:pointer;min-width:2px}
-  .tl-seg:hover{outline:1px solid #e8eaef;outline-offset:1px}
-  .tl-axis{display:flex;justify-content:space-between;font-size:10px;color:#6c7387;margin-top:4px}
-  .tl-legend{display:flex;align-items:center;gap:12px;font-size:11px;color:#8b93a7;margin-top:6px}
-  .tl-legend .sw{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:middle}
-  .tl-legend .sw.on{background:#3ddc84}
-  .tl-legend .sw.off{background:#2a2f3a}
-  .tl-hint{margin-left:auto;color:#6f8cff;text-align:right}
-  .sess-title{font-size:11px;color:#6c7387;margin:8px 0 2px}
-  .msess{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #262b36;font-size:12.5px}
-  .msess:last-child{border-bottom:none}
-  .msess .mt{color:#dfe6f5}
-  .msess .md{color:#8b93a7;white-space:nowrap}
-  .msess.ongoing .mt{color:#3ddc84}
-  tbody tr:hover td{background:#1b1f28}
-  tbody tr.starred:hover td{background:rgba(255,212,121,.09)}
-  .events{margin-top:18px}
-  .ev{font-size:12px;color:#aab2c4;padding:2px 0}
-  .tag{display:inline-block;padding:0 6px;border-radius:4px;margin-right:6px}
-  .tag.on{background:#173827;color:#3ddc84}
-  .tag.off{background:#2a1e22;color:#ff9aa8}
-  .starbtn{background:none;border:none;color:#5c6478;cursor:pointer;font-size:15px;line-height:1;padding:0 3px 0 0;vertical-align:middle}
-  .starbtn:hover{color:#ffd479}
-  .starbtn.on{color:#ffd479;text-shadow:0 0 7px rgba(255,212,121,.6)}
-  tr.starred td{background:rgba(255,212,121,.05)}
-  .ev{padding:3px 0}
-  .ev .nm{color:#dfe6f5}
-  .ev.pinned{background:linear-gradient(90deg,rgba(255,212,121,.16),rgba(255,212,121,.03));
-             border:1px solid rgba(255,212,121,.38);border-left:3px solid #ffd479;border-radius:7px;
-             padding:6px 10px;margin:5px 0;color:#f4e6c3;font-size:13px}
-  .ev.pinned .nm{color:#ffd479;font-weight:600}
-  .tag.star{background:#4a3a12;color:#ffd479}
-</style></head><body><div class="wrap">
-  <h1>抖音在线监控</h1>
-  <div class="sub" id="sub">加载中…</div>
-  <div class="err" id="err"></div>
-  <div class="cards">
-    <div class="card">当前在线<b id="online">-</b></div>
-    <div class="card">监控好友<b id="total">-</b></div>
-    <div class="card">最近采样<b id="lastpoll" style="font-size:14px">-</b></div>
-  </div>
-  <div class="tablewrap">
-  <table><thead><tr><th>好友</th><th>状态</th><th>在线情况</th><th>近24小时</th></tr></thead>
-  <tbody id="rows"></tbody></table>
-  </div>
-  <div class="events"><h3 style="font-size:14px;margin:0 0 6px">最近上下线</h3><div id="events"></div></div>
-  <div class="modal" id="modal" onclick="if(event.target===this) closeModal()">
-    <div class="modal-box">
-      <div class="modal-head"><b id="modal-title">近24小时在线明细</b><button class="modal-close" onclick="closeModal()">✕</button></div>
-      <div class="modal-sub" id="modal-sub"></div>
-      <div class="tl-wrap">
-        <div class="tl-bar" id="tl-bar"></div>
-        <div class="tl-axis"><span>24小时前</span><span>18小时前</span><span>12小时前</span><span>6小时前</span><span>现在</span></div>
-        <div class="tl-legend"><span><i class="sw on"></i>在线</span><span><i class="sw off"></i>离线</span><span class="tl-hint" id="tl-hint">点/悬停色块看时段</span></div>
-      </div>
-      <div class="sess-title">在线时段（最新在前）</div>
-      <div id="modal-list"></div>
+  .modal-box{width:100%;max-width:520px;max-height:80vh;overflow-y:auto;background:var(--surface);border:1px solid var(--line-strong);border-radius:16px;padding:20px 24px 16px;box-shadow:0 16px 48px rgba(0,0,0,.45);animation:pop .2s cubic-bezier(.22,1,.36,1) both}
+  @keyframes pop{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+  @media (prefers-reduced-motion:reduce){.modal-box{animation:none}}
+  .modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+  .modal-head b{font-size:15px;font-weight:600;line-height:1.5}
+  .modal-sub{font-size:12px;color:var(--muted);margin-top:4px}
+  .iconbtn.close{width:28px;height:28px;margin:-2px -6px 0 0}
+  .tl-wrap{margin:16px 0 14px}
+  .tl-bar{display:flex;gap:2px;height:32px}
+  .tl-seg{flex:1;min-width:2px;border-radius:2px;cursor:pointer}
+  .tl-seg:hover{outline:1px solid rgba(232,237,246,.5);outline-offset:1px}
+  .tl-axis{display:flex;justify-content:space-between;font-size:10px;color:var(--muted);margin-top:6px;font-family:var(--mono)}
+  .tl-legend{display:flex;align-items:center;gap:14px;font-size:11px;color:var(--muted);margin-top:8px;flex-wrap:wrap}
+  .tl-legend .sw{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:middle}
+  .tl-legend .sw.on{background:var(--green)}
+  .tl-legend .sw.off{background:#252b36}
+  .tl-hint{margin-left:auto;color:var(--text-2);text-align:right;font-size:11px}
+  .sess-title{font-size:12px;color:var(--muted);margin:14px 0 4px}
+  .msess{display:flex;align-items:baseline;justify-content:space-between;gap:16px;padding:7px 0;border-bottom:1px solid var(--line);font-size:12px}
+  .msess:last-child{border-bottom:0}
+  .msess .mt{color:var(--text-2);font-family:var(--mono);white-space:nowrap}
+  .msess .md{color:var(--muted);white-space:nowrap}
+  .msess.ongoing .mt{color:var(--green)}
+  .modal-empty{padding:12px 0;color:var(--muted);font-size:12px}
+  :focus-visible{outline:2px solid rgba(232,237,246,.5);outline-offset:2px;border-radius:4px}
+  @media (max-width:720px){
+    .app{padding:16px 12px 32px}
+    .top{flex-direction:column;gap:14px}
+    .stats{gap:24px}
+    th,td{padding-left:14px;padding-right:14px}
+    .panel-head{padding:12px 14px 10px}
+    .r24{padding:10px 14px}
+    .ev{flex-wrap:wrap;gap:2px 10px}
+    .ev-name{flex:0 0 auto;max-width:180px}
+    .ev-time{flex-basis:100%;white-space:normal}
+    .ev-dur{flex-basis:auto}
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <img src="/icon-192.png" alt="">
+      <div><h1>抖音在线监控</h1><div class="sub" id="sub">加载中…</div></div>
     </div>
+    <div class="stats">
+      <div class="stat"><span class="stat-k">在线</span><span class="stat-v"><b id="online">–</b><span class="of">/ <span id="total">–</span></span></span></div>
+      <div class="stat"><span class="stat-k">最近采样</span><span class="stat-v small" id="lastpoll">–</span></div>
+    </div>
+  </header>
+  <div class="err" id="err"></div>
+  <section class="panel">
+    <div class="panel-head"><h2>好友</h2><span class="hint">在线优先 · 特别关注置顶</span></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>好友</th><th>状态</th><th>在线情况</th><th>近24小时</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </section>
+  <section class="panel">
+    <div class="panel-head"><h2>最近上下线</h2><span class="hint">特别关注置顶</span></div>
+    <div class="events" id="events"></div>
+  </section>
+</div>
+<div class="modal" id="modal" onclick="if(event.target===this) closeModal()">
+  <div class="modal-box">
+    <div class="modal-head">
+      <div><b id="modal-title">近24小时在线明细</b><div class="modal-sub" id="modal-sub"></div></div>
+      <button class="iconbtn close" onclick="closeModal()" aria-label="关闭" title="关闭"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+    </div>
+    <div class="tl-wrap">
+      <div class="tl-bar" id="tl-bar"></div>
+      <div class="tl-axis"><span>24小时前</span><span>18小时前</span><span>12小时前</span><span>6小时前</span><span>现在</span></div>
+      <div class="tl-legend"><span><i class="sw on"></i>在线</span><span><i class="sw off"></i>离线</span><span class="tl-hint" id="tl-hint">点色块看时段</span></div>
+    </div>
+    <div class="sess-title">在线时段 · 最新在前</div>
+    <div id="modal-list"></div>
   </div>
 </div>
 <script>
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ICON = {
+  star: '<svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.12 2.12 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.12 2.12 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.12 2.12 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.12 2.12 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.12 2.12 0 0 0 1.597-1.16z"/></svg>',
+  pencil: '<svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>',
+  check: '<svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
+  x: '<svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
+  chev: '<svg class="ico chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>'
+};
 function fmtDur(sec){
   sec = Math.max(0, Math.floor(sec || 0));
   if (sec < 60) return sec + ' 秒';
@@ -1381,6 +1460,11 @@ function bjtParts(ts){
     date: d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()),
     time: pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ':' + pad2(d.getUTCSeconds())
   };
+}
+function bjtDateStr(offsetDays){
+  const ms = Date.now() + 480 * 60000 - (offsetDays || 0) * 86400000;
+  const d = new Date(ms);
+  return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
 }
 function dayPrefix(dateStr){
   if (dateStr === bjtDateStr(0)) return '今天';
@@ -1403,7 +1487,25 @@ function fmtAgo(sec){
   const d = Math.floor(h / 24), hh = h % 24;
   return d + ' 天' + (hh ? ' ' + hh + ' 小时' : '') + '前';
 }
-const PENCIL = '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>';
+function fmtDayHM(ts){
+  const p = bjtParts(ts);
+  return dayPrefix(p.date) + ' ' + p.time.slice(0, 5);
+}
+function fmtEventTime(e){
+  if (!e.ts) return e.time || '';
+  const age = Math.max(0, Math.floor(Date.now() / 1000 - e.ts));
+  if (age >= 86400) return (e.time || '').slice(0, 16);
+  const p = bjtParts(e.ts);
+  return fmtAgo(age) + '（' + dayPrefix(p.date) + ' ' + p.time + '）';
+}
+function fmtSessionShort(dur){
+  dur = Math.max(0, Math.round(dur || 0));
+  if (dur < 60) return dur + ' 秒';
+  const m = Math.floor(dur / 60);
+  if (m < 60) return m + ' 分钟';
+  const h = Math.floor(m / 60), mm = m % 60;
+  return h + ' 小时' + (mm ? ' ' + mm + ' 分钟' : '');
+}
 let editingSec = null;
 let lastState = null;
 function cancelEdit(){ editingSec = null; tick(); }
@@ -1412,7 +1514,7 @@ function startEdit(btn){
   const cell = btn.closest('td');
   const remark = btn.dataset.remark || '';
   editingSec = sec;
-  cell.innerHTML = `<input class="rmedit" id="rmedit-input" value="${esc(remark)}" placeholder="备注（留空显示原昵称）" maxlength="40"><button class="rmsave" data-sec="${sec}" onclick="saveRemark(this)">保存</button><button class="rmcancel" onclick="cancelEdit()">取消</button>`;
+  cell.innerHTML = `<div class="person"><input class="rmedit" value="${esc(remark)}" placeholder="备注（留空显示昵称）" maxlength="40" aria-label="备注"><span class="edit-actions"><button class="iconbtn rmsave" data-sec="${sec}" onclick="saveRemark(this)" title="保存" aria-label="保存">${ICON.check}</button><button class="iconbtn rmcancel" onclick="cancelEdit()" title="取消" aria-label="取消">${ICON.x}</button></span></div>`;
   const inp = cell.querySelector('input');
   inp.focus(); inp.select();
   inp.addEventListener('keydown', ev => {
@@ -1449,26 +1551,10 @@ async function toggleStar(btn){
       body: JSON.stringify({sec_uid: sec, starred: want})
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok || !j.ok) { alert(j.error || ('操作失败 HTTP ' + r.status)); }
-    else { await tick(); }
+    if (!r.ok || !j.ok) { alert(j.error || ('操作失败 HTTP ' + r.status)); btn.disabled = false; return; }
+    await tick();
   } catch (e) { alert('操作失败：' + e); }
   btn.disabled = false;
-}
-function bjtDateStr(offsetDays){
-  const ms = Date.now() + 480 * 60000 - (offsetDays || 0) * 86400000;   // Date.now() 是 UTC，+8h 后取 UTC 字段 = 北京时间日期
-  const d = new Date(ms);
-  return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
-}
-function fmtEventTime(e){
-  if (!e.ts) return e.time || '';
-  const age = Math.max(0, Math.floor(Date.now() / 1000 - e.ts));
-  if (age >= 86400) return (e.time || '').slice(0, 16);   // 超过一天：YYYY-MM-DD HH:MM
-  const p = bjtParts(e.ts);
-  return fmtAgo(age) + '（' + dayPrefix(p.date) + ' ' + p.time + '）';
-}
-function fmtDayHM(ts){
-  const p = bjtParts(ts);
-  return dayPrefix(p.date) + ' ' + p.time.slice(0, 5);
 }
 function openRecent(sec){
   if (!lastState) return;
@@ -1480,7 +1566,6 @@ function openRecent(sec){
   document.getElementById('modal-sub').textContent = cnt
     ? ('共 ' + cnt + ' 次 · 累计 ' + fmtDur(secs) + ' · 在线占比 ' + (secs / 86400 * 100).toFixed(1) + '%')
     : '近24小时内没有在线记录';
-  // 24 小时时间轴：48 个 30 分钟色块（在线=绿，离线=深灰；部分在线按占比调透明度）
   const end = lastState.now_ts || Math.floor(Date.now() / 1000);
   const start = end - 86400;
   const BUCKET = 1800, N = 48;
@@ -1492,12 +1577,12 @@ function openRecent(sec){
     for (const se of list) ov += Math.max(0, Math.min(se.end_ts, b) - Math.max(se.start_ts, a));
     ov = Math.min(BUCKET, Math.max(0, ov));
     const ratio = ov / BUCKET;
-    const bg = ov > 0 ? `rgba(61,220,132,${(0.35 + 0.65 * ratio).toFixed(2)})` : '#2a2f3a';
+    const bg = ov > 0 ? `rgba(76,195,138,${(0.3 + 0.7 * ratio).toFixed(2)})` : '#252b36';
     html += `<div class="tl-seg" style="background:${bg}" data-a="${a}" data-b="${b}" data-ov="${ov}"></div>`;
   }
   bar.innerHTML = html;
   const hint = document.getElementById('tl-hint');
-  hint.textContent = '点/悬停色块看时段';
+  hint.textContent = '点色块看时段';
   bar.querySelectorAll('.tl-seg').forEach(el => {
     const a = +el.dataset.a, b = +el.dataset.b, ov = +el.dataset.ov;
     const txt = fmtDayHM(a) + ' - ' + fmtDayHM(b) + ' · ' + (ov > 0 ? '在线 ' + fmtDur(ov) : '离线');
@@ -1508,18 +1593,66 @@ function openRecent(sec){
   });
   document.getElementById('modal-list').innerHTML = list.length ? list.map(s =>
     `<div class="msess${s.ongoing ? ' ongoing' : ''}"><span class="mt">${esc(fmtDateTime(s.start_ts))} - ${s.ongoing ? '至今' : esc(fmtDateTime(s.end_ts))}</span><span class="md">${esc(fmtDur(s.duration))}</span></div>`
-  ).join('') : '<div class="modal-sub">近24小时内没有在线记录</div>';
+  ).join('') : '<div class="modal-empty">近24小时内没有在线记录</div>';
   document.getElementById('modal').classList.add('show');
 }
 function closeModal(){ document.getElementById('modal').classList.remove('show'); }
 document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeModal(); });
-function fmtSession(dur){
-  dur = Math.max(0, Math.round(dur || 0));
-  if (dur < 60) return '本次共计上线 ' + dur + ' 秒';
-  const m = Math.floor(dur / 60);
-  if (m < 60) return '本次共计上线 ' + m + ' 分钟';
-  const h = Math.floor(m / 60), mm = m % 60;
-  return '本次共计上线 ' + h + ' 小时' + (mm ? ' ' + mm + ' 分钟' : '');
+function renderRows(users){
+  document.getElementById('rows').innerHTML = users.map(u => {
+    const sec = esc(u.sec_uid || '');
+    const online = !!u.online, starred = !!u.starred;
+    const status = online
+      ? '<span class="status on"><i class="dot on"></i>在线</span>'
+      : '<span class="status off"><i class="dot"></i>离线</span>';
+    const display = u.name || u.nickname || '';
+    let tip = display;
+    if (u.remark && u.nickname && u.nickname !== display) tip += `（原昵称：${u.nickname}）`;
+    let info;
+    if (online) {
+      info = `<span class="mainline dur">已在线 ${esc(fmtDur(u.online_seconds || 0))}</span><span class="subline">${esc(fmtDateTime(u.since_ts))} 上线</span>`;
+    } else if (u.last_active_ts) {
+      info = `<span class="mainline">${esc(fmtAgo(u.last_active_age))}</span><span class="subline">最近活跃 · ${esc(fmtDateTime(u.last_active_ts))}</span>`;
+    } else {
+      info = '<span class="mainline muted">未知</span>';
+    }
+    const rCnt = u.recent_count || 0, rSec = u.recent_seconds || 0;
+    const recentTxt = (rCnt || rSec)
+      ? `<span class="mainline dur">${esc(fmtDur(rSec))}</span><span class="subline">${rCnt} 次${ICON.chev}</span>`
+      : '<span class="mainline muted">—</span><span class="subline">0 次</span>';
+    return `<tr class="${starred ? 'starred' : ''}">
+      <td class="nmcell"><div class="person">
+        <button class="iconbtn starbtn ${starred ? 'on' : ''}" data-sec="${sec}" data-starred="${starred ? '1' : '0'}" onclick="toggleStar(this)" title="${starred ? '取消特别关注' : '特别关注'}" aria-label="${starred ? '取消特别关注' : '特别关注'}" aria-pressed="${starred ? 'true' : 'false'}">${ICON.star}</button>
+        <span class="nmtext" title="${esc(tip)}">${esc(display)}</span>
+        <button class="iconbtn editbtn" data-sec="${sec}" data-remark="${esc(u.remark || '')}" onclick="startEdit(this)" title="编辑备注" aria-label="编辑备注">${ICON.pencil}</button>
+      </div></td>
+      <td>${status}</td>
+      <td><div class="info">${info}</div></td>
+      <td class="r24-cell"><button class="r24" data-sec="${sec}" onclick="openRecent(this.dataset.sec)" title="查看近24小时在线明细">${recentTxt}</button></td>
+    </tr>`;
+  }).join('');
+}
+function evHtml(e){
+  const pinned = !!e.pinned;
+  const online = e.type === 'online';
+  const label = online ? '上线' : '下线';
+  const durTxt = (!online && e.duration != null) ? ('本次共计上线 ' + fmtSessionShort(e.duration)) : '';
+  return `<div class="ev${pinned ? ' pinned' : ''}">
+    <span class="ev-type"><i class="dot${online ? ' on' : ''}"></i>${label}</span>
+    <span class="ev-name${pinned ? ' star' : ''}" title="${esc(e.name)}">${pinned ? ICON.star : ''}${esc(e.name)}</span>
+    <span class="ev-time mono">${esc(fmtEventTime(e))}</span>
+    ${durTxt ? `<span class="ev-dur">${esc(durTxt)}</span>` : ''}
+  </div>`;
+}
+function renderEvents(events){
+  const el = document.getElementById('events');
+  if (!events.length) { el.innerHTML = '<div class="empty">暂无上下线记录</div>'; return; }
+  const pinned = events.filter(e => e.pinned);
+  const normal = events.filter(e => !e.pinned);
+  let html = '';
+  if (pinned.length) html += '<div class="events-pinned">' + pinned.map(evHtml).join('') + '</div>';
+  if (normal.length) html += '<div class="events-scroll">' + normal.map(evHtml).join('') + '</div>';
+  el.innerHTML = html;
 }
 async function tick(){
   try {
@@ -1529,76 +1662,18 @@ async function tick(){
     lastState = d;
     document.getElementById('online').textContent = d.online_count;
     document.getElementById('total').textContent = d.total;
-    document.getElementById('lastpoll').textContent = d.last_poll_text || '-';
+    document.getElementById('lastpoll').textContent = d.last_poll_text || '—';
     document.getElementById('err').textContent = d.error ? ('错误：' + d.error) : '';
-    // 正在编辑备注时不要重绘表格，避免打断输入
-    const ae = document.activeElement;
-    const editing = !!editingSec || !!(ae && ae.tagName === 'INPUT');
-    if (!editing) {
-      document.getElementById('rows').innerHTML = (d.users || []).map(u => {
-        const sec = esc(u.sec_uid || '');
-        const online = !!u.online;
-        const starred = !!u.starred;
-        const status = online
-          ? '<span class="dot on"></span><span class="on-text">在线</span>'
-          : '<span class="dot"></span><span class="off-text">离线</span>';
-        const display = u.name || u.nickname || '';
-        let tip = display;
-        if (u.remark && u.nickname && u.nickname !== display) tip += `（原昵称：${u.nickname}）`;
-        let info;
-        if (online) {
-          info = `<span class="dur">已在线 ${esc(fmtDur(u.online_seconds || 0))}</span><div class="cell2">${esc(fmtDateTime(u.since_ts))} 上线</div>`;
-        } else if (u.last_active_ts) {
-          info = `<span class="off-text">${esc(fmtAgo(u.last_active_age))}</span><div class="cell2">最近活跃 ${esc(fmtDateTime(u.last_active_ts))}</div>`;
-        } else {
-          info = '<span class="off-text">未知</span>';
-        }
-        const rCnt = u.recent_count || 0, rSec = u.recent_seconds || 0;
-        const recentTxt = (rCnt || rSec)
-          ? `<span class="r24-dur">${esc(fmtDur(rSec))}</span><div class="r24-count">${rCnt} 次<span class="r24-more">详情 ›</span></div>`
-          : '<span class="off-text">—</span><div class="r24-count">0 次</div>';
-        return `<tr class="${starred ? 'starred' : ''}">
-          <td class="nmcell"><button class="starbtn ${starred ? 'on' : ''}" data-sec="${sec}" data-starred="${starred ? '1' : '0'}" onclick="toggleStar(this)" title="${starred ? '取消特别关注' : '特别关注'}">${starred ? '★' : '☆'}</button><span class="nmtext" title="${esc(tip)}">${esc(display)}</span><button class="editbtn" data-sec="${sec}" data-remark="${esc(u.remark || '')}" onclick="startEdit(this)" title="编辑备注">${PENCIL}</button></td>
-          <td>${status}</td>
-          <td class="online-info">${info}</td>
-          <td class="r24-info" data-sec="${sec}" onclick="openRecent(this.dataset.sec)" title="点击查看近24小时在线明细">${recentTxt}</td></tr>`;
-      }).join('');
-    }
-    document.getElementById('events').innerHTML = (d.events || []).map(e => {
-      const label = e.type === 'online' ? '上线' : '下线';
-      const durTxt = (e.type !== 'online' && e.duration != null) ? ' · ' + fmtSession(e.duration) : '';
-      const star = e.pinned ? '<span class="tag star">★ 特别关注</span>' : '';
-      return `<div class="ev${e.pinned ? ' pinned' : ''}">${star}<span class="tag ${e.type === 'online' ? 'on' : 'off'}">${label}</span><span class="nm">${esc(e.name)}</span> · ${esc(fmtEventTime(e))}${esc(durTxt)}</div>`;
-    }).join('') || '<div class="ev">暂无</div>';
     document.getElementById('sub').textContent = '自动刷新 · 更新于 ' + d.updated_at;
+    const editing = !!editingSec;
+    if (!editing) renderRows(d.users || []);
+    renderEvents(d.events || []);
   } catch (e) { document.getElementById('err').textContent = '看板服务未连接'; }
 }
 tick(); setInterval(tick, 15000);
-</script></body></html>"""
+</script>
+</body></html>"""
 
-
-WEBMANIFEST = json.dumps(
-    {
-        "id": "/",
-        "name": "抖音在线监控",
-        "short_name": "在线监控",
-        "description": "抖音好友在线状态监控看板",
-        "lang": "zh-CN",
-        "start_url": "/",
-        "scope": "/",
-        "display": "standalone",
-        "orientation": "any",
-        "background_color": "#14161b",
-        "theme_color": "#14161b",
-        "icons": [
-            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
-            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
-            {"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any"},
-        ],
-    },
-    ensure_ascii=False,
-    indent=2,
-)
 
 DASH_PASSWORD = ""
 DASH_TOKEN = ""
@@ -1707,37 +1782,49 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
 
 LOGIN_HTML = r"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>抖音在线监控 · 登录</title>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>抖音在线监控 · 登录</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
-<meta name="theme-color" content="#14161b">
+<meta name="theme-color" content="#0f1115">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="在线监控">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <style>
-  :root{color-scheme:dark}
-  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-       background:#14161b;color:#e8eaef;font:14px/1.6 "Microsoft YaHei",system-ui,sans-serif}
-  .box{width:300px;background:#1b1e25;border:1px solid #2b303c;border-radius:10px;padding:22px 20px}
-  h1{font-size:17px;margin:0 0 4px}
-  p{color:#8b93a7;font-size:12px;margin:0 0 14px}
-  input{width:100%;box-sizing:border-box;padding:9px 10px;border-radius:6px;border:1px solid #333846;
-        background:#12141a;color:#e8eaef;outline:none;font-size:15px}
-  input:focus{border-color:#4f7cff}
-  button{width:100%;margin-top:12px;padding:9px;border-radius:6px;border:1px solid #3d6bff;
-         background:#3d6bff;color:#fff;font-size:14px;cursor:pointer}
-  .err{color:#ff9aa8;font-size:12px;min-height:18px;margin-top:8px}
-</style></head><body>
+  :root{color-scheme:dark;--bg:#0f1115;--surface:#15181e;--surface-2:#1b1f27;--line:rgba(232,237,246,.08);--line-strong:rgba(232,237,246,.16);--text:#e8ebf1;--muted:#7a8394;--red:#e5484d;--sans:"PingFang SC","Microsoft YaHei UI","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif}
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+  .box{width:100%;max-width:340px;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:28px 28px 24px}
+  .box img{width:44px;height:44px;border-radius:11px;display:block;margin-bottom:16px}
+  h1{font-size:18px;font-weight:600;margin:0;line-height:1.4}
+  p{font-size:12px;color:var(--muted);margin:4px 0 20px}
+  label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}
+  input{width:100%;height:40px;padding:0 12px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:14px;outline:none}
+  input::placeholder{color:var(--muted)}
+  input:focus{border-color:rgba(232,237,246,.38)}
+  button{width:100%;height:40px;margin-top:14px;border:0;border-radius:8px;background:#e8ebf1;color:#121418;font-size:14px;font-weight:500;cursor:pointer;transition:background-color .14s}
+  button:hover{background:#d7dbe4}
+  .err{min-height:18px;font-size:12px;color:var(--red);margin-top:10px}
+  :focus-visible{outline:2px solid rgba(232,237,246,.5);outline-offset:2px}
+</style>
+</head>
+<body>
 <form class="box" method="post" action="/login">
+  <img src="/icon-192.png" alt="">
   <h1>抖音在线监控</h1>
   <p>局域网访问需要密码</p>
-  <input type="password" name="password" placeholder="密码" autofocus autocomplete="current-password">
-  <button type="submit">进入</button>
+  <label for="pw">访问密码</label>
+  <input id="pw" type="password" name="password" placeholder="输入密码" autofocus autocomplete="current-password">
+  <button type="submit">进入看板</button>
   <div class="err">{{ERROR}}</div>
-</form></body></html>"""
+</form>
+</body></html>"""
 
 
 def login_page(error=""):
