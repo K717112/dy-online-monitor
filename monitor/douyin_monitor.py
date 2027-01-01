@@ -1627,7 +1627,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="hidden-bar" id="hidden-bar" hidden></div>
   </section>
   <section class="panel">
-    <div class="panel-head"><h2>最近上下线</h2><span class="hint">特别关注置顶</span></div>
+    <div class="panel-head"><h2>最近上下线</h2></div>
     <div class="events" id="events"></div>
   </section>
 </div>
