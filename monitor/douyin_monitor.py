@@ -674,6 +674,142 @@ def set_remark(sec_uid, remark):
     return True, new_name
 
 
+def _hidden_map(cfg):
+    h = cfg.get("hidden") if isinstance(cfg, dict) else None
+    return h if isinstance(h, dict) else {}
+
+
+def _hidden_active_for_user(ent, u, now):
+    """当前是否仍应隐藏该用户。days 过期失效；until_online 在隐藏后出现新一次上线（since > at）时失效。"""
+    if not isinstance(ent, dict) or not isinstance(u, dict):
+        return False
+    mode = ent.get("mode")
+    if mode == "days":
+        return now < int(ent.get("until") or 0)
+    if mode == "until_online":
+        at = int(ent.get("at") or 0)
+        if not at:
+            return False
+        if u.get("online") and int(u.get("since") or 0) > at:
+            return False
+        return True
+    return False
+
+
+def hidden_for_dashboard(cfg, state, now):
+    hidden = _hidden_map(cfg)
+    users = state.get("users", {}) if isinstance(state, dict) else {}
+    out = []
+    for sec, ent in hidden.items():
+        if not isinstance(sec, str) or not isinstance(ent, dict):
+            continue
+        u = users.get(sec)
+        if not isinstance(u, dict):
+            continue
+        if not _hidden_active_for_user(ent, u, now):
+            continue
+        mode = ent.get("mode")
+        name = u.get("name") or ent.get("name") or sec[:10]
+        if mode == "days":
+            until = int(ent.get("until") or 0)
+            if now >= until:
+                continue
+            out.append({"sec_uid": sec, "name": name, "mode": "days", "until": until,
+                        "days": int(ent.get("days") or 1)})
+        elif mode == "until_online":
+            out.append({"sec_uid": sec, "name": name, "mode": "until_online", "at": int(ent.get("at") or 0)})
+    out.sort(key=lambda x: (x.get("name") or "").lower())
+    return out
+
+
+def set_hidden(sec_uid, mode, days=None):
+    sec_uid = (sec_uid or "").strip()
+    if not sec_uid:
+        return False, "缺少 sec_uid"
+    now = int(time.time())
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        hidden = dict(_hidden_map(cfg))
+        if mode == "until_online":
+            hidden[sec_uid] = {"mode": "until_online", "at": now}
+        elif mode == "days":
+            try:
+                days = int(days)
+            except Exception:
+                return False, "天数不对"
+            if days < 1 or days > 3650:
+                return False, "天数需在 1-3650 之间"
+            hidden[sec_uid] = {"mode": "days", "at": now, "days": days, "until": now + days * 86400}
+        else:
+            return False, "未知的隐藏方式"
+        cfg["hidden"] = hidden
+        save_json(CONFIG_PATH, cfg)
+    try:
+        save_json(DASHBOARD_PATH, build_dashboard(load_state(), cfg))
+    except Exception:
+        pass
+    return True, "ok"
+
+
+def unhide_user(sec_uid):
+    sec_uid = (sec_uid or "").strip()
+    if not sec_uid:
+        return False, "缺少 sec_uid"
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        hidden = dict(_hidden_map(cfg))
+        if sec_uid in hidden:
+            hidden.pop(sec_uid, None)
+            if hidden:
+                cfg["hidden"] = hidden
+            else:
+                cfg.pop("hidden", None)
+            save_json(CONFIG_PATH, cfg)
+    try:
+        save_json(DASHBOARD_PATH, build_dashboard(load_state(), cfg))
+    except Exception:
+        pass
+    return True, "ok"
+
+
+def cleanup_hidden(state):
+    """清理过期/已再次上线的隐藏项，避免 until_online 在好友下线后又重新隐藏。"""
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        hidden = _hidden_map(cfg)
+        if not hidden:
+            return False, cfg
+        users = state.get("users", {}) if isinstance(state, dict) else {}
+        now = int(time.time())
+        changed = False
+        for sec, ent in list(hidden.items()):
+            if not isinstance(ent, dict):
+                hidden.pop(sec, None)
+                changed = True
+                continue
+            mode = ent.get("mode")
+            if mode == "days":
+                if now >= int(ent.get("until") or 0):
+                    hidden.pop(sec, None)
+                    changed = True
+            elif mode == "until_online":
+                at = int(ent.get("at") or 0)
+                u = users.get(sec)
+                if not isinstance(u, dict) or (u.get("online") and int(u.get("since") or 0) > at):
+                    hidden.pop(sec, None)
+                    changed = True
+            else:
+                hidden.pop(sec, None)
+                changed = True
+        if changed:
+            if hidden:
+                cfg["hidden"] = hidden
+            else:
+                cfg.pop("hidden", None)
+            save_json(CONFIG_PATH, cfg)
+        return changed, cfg
+
+
 def set_star(sec_uid, starred):
     """看板设置/取消「特别关注」：存到 config.json 的 starred 列表。"""
     sec_uid = (sec_uid or "").strip()
@@ -991,6 +1127,13 @@ def poll_once(cfg, state, friends_cache):
     if not targets:
         raise RuntimeError("没有监控目标：先运行 friends 命令，或在 config.json 的 targets 里加 {name, sec_uid}")
 
+    # 清掉已不在当前目标里的旧用户（仅在 state 层清理，SQLite 历史保留）
+    target_secs = {t["sec_uid"] for t in targets}
+    for stale in [k for k in list(state.get("users", {}).keys()) if k not in target_secs]:
+        state["users"].pop(stale, None)
+    if isinstance(state.get("events"), list):
+        state["events"] = [e for e in state["events"] if isinstance(e, dict) and (e.get("sec_uid") or "") in target_secs]
+
     active = fetch_active([t["sec_uid"] for t in targets])
     now = int(time.time())
     window = int(cfg.get("online_window_seconds", 60))   # Rule 1：命中窗口
@@ -1135,7 +1278,15 @@ def recent_sessions_summary(now=None):
 
 
 def build_dashboard(state, cfg):
-    users = list(state.get("users", {}).values())
+    now = int(time.time())
+    st_users = state.get("users", {}) if isinstance(state, dict) else {}
+    hidden_cfg = _hidden_map(cfg)
+    hidden_secs = set()
+    for _sec, _ent in hidden_cfg.items():
+        _u = st_users.get(_sec)
+        if isinstance(_u, dict) and _hidden_active_for_user(_ent, _u, now):
+            hidden_secs.add(_sec)
+    users = [u for u in st_users.values() if (u.get("sec_uid") or "") not in hidden_secs]
     starred = {str(x) for x in (cfg.get("starred") or []) if isinstance(x, str) and x}
     def _sort_key(u):
         online = bool(u.get("online"))
@@ -1147,7 +1298,6 @@ def build_dashboard(state, cfg):
         if not ts:
             return "—"
         return datetime.fromtimestamp(ts, BJT).strftime("%m-%d %H:%M:%S")
-    now = int(time.time())
     out = []
     recent = recent_sessions_summary(now)
     for u in users:
@@ -1186,6 +1336,8 @@ def build_dashboard(state, cfg):
         if not sec:
             mu = by_name.get(e.get("name"))
             sec = (mu or {}).get("sec_uid") or ""
+        if not sec or sec not in by_sec:
+            continue
         raw.append(
             {
                 "time": e.get("time", ""),
@@ -1203,6 +1355,8 @@ def build_dashboard(state, cfg):
     pinned = []
     pinned_keys = set()
     for sec in starred:
+        if sec in hidden_secs:
+            continue
         u = by_sec.get(sec)
         if u and u.get("online") and u.get("since_ts"):
             ts = u["since_ts"]
@@ -1231,6 +1385,7 @@ def build_dashboard(state, cfg):
     normal = [x for x in raw if (x.get("sec_uid"), x.get("ts"), x.get("type")) not in pinned_keys]
     events_out = (pinned + normal)[:60]
 
+    hidden_list = hidden_for_dashboard(cfg, state, now)
     return {
         "updated_at": now_bjt_text(),
         "now_ts": now,
@@ -1238,6 +1393,8 @@ def build_dashboard(state, cfg):
         "error": state.get("error", "") or state.get("friends_error", ""),
         "online_count": sum(1 for u in users if u.get("online")),
         "total": len(users),
+        "hidden_count": len(hidden_list),
+        "hidden": hidden_list,
         "users": out,
         "events": events_out,
         "source": "api",
@@ -1332,6 +1489,28 @@ DASHBOARD_HTML = r"""<!doctype html>
   .r24{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:2px;width:100%;padding:10px 20px;border:0;background:transparent;text-align:left;cursor:pointer;line-height:1.45;transition:background-color .14s}
   .r24 .subline{display:inline-flex;align-items:center;gap:4px}
   .r24-label{display:none}
+  .hidden-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 20px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+  .hidden-bar[hidden]{display:none}
+  .linkbtn{border:0;background:transparent;color:var(--text-2);font-size:12px;cursor:pointer;padding:4px 8px;border-radius:6px;transition:color .14s,background-color .14s}
+  .linkbtn:hover{color:var(--text);background:var(--surface-2)}
+  .modal-box.small{max-width:400px}
+  .field-label{display:block;font-size:12px;color:var(--muted);margin:16px 0 6px}
+  .select{width:100%;height:38px;padding:0 10px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:13px;outline:none}
+  .select:focus{border-color:rgba(232,237,246,.35)}
+  .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+  .btn{height:34px;padding:0 14px;border-radius:8px;font-size:13px;cursor:pointer;border:1px solid transparent;transition:background-color .14s,color .14s,border-color .14s}
+  .btn.ghost{background:transparent;border-color:var(--line-strong);color:var(--text-2)}
+  .btn.ghost:hover{color:var(--text);background:var(--surface-2)}
+  .btn.primary{background:#e8ebf1;color:#121418;font-weight:500}
+  .btn.primary:hover{background:#d7dbe4}
+  .btn.sm{height:28px;padding:0 10px;font-size:12px}
+  .hlist{margin-top:14px;max-height:50vh;overflow-y:auto}
+  .hrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}
+  .hrow:last-child{border-bottom:0}
+  .hrow .hname{font-size:13px;color:var(--text);font-weight:500;margin-right:8px}
+  .hrow .hdesc{font-size:12px;color:var(--muted)}
+  #rows tr{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+  #rows .rmedit{-webkit-user-select:text;user-select:text}
   .chev{color:var(--muted);margin-left:2px}
   .events-pinned{padding:6px 4px 2px}
   .events-scroll{max-height:420px;overflow-y:auto;padding:6px 8px 8px;scrollbar-width:thin;scrollbar-color:#333a47 transparent}
@@ -1386,6 +1565,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     .top{flex-direction:column;gap:14px}
     .stats{gap:24px}
     .panel-head{padding:12px 14px 10px}
+    .hidden-bar{padding:10px 14px}
     .table-wrap{overflow:visible}
     table{display:block;min-width:0;width:100%}
     thead{display:none}
@@ -1429,7 +1609,6 @@ DASHBOARD_HTML = r"""<!doctype html>
 <div class="app">
   <header class="top">
     <div class="brand">
-      <img src="/icon-192.png" alt="">
       <div><h1>抖音在线监控</h1><div class="sub" id="sub">加载中…</div></div>
     </div>
     <div class="stats">
@@ -1445,6 +1624,7 @@ DASHBOARD_HTML = r"""<!doctype html>
         <tbody id="rows"></tbody>
       </table>
     </div>
+    <div class="hidden-bar" id="hidden-bar" hidden></div>
   </section>
   <section class="panel">
     <div class="panel-head"><h2>最近上下线</h2><span class="hint">特别关注置顶</span></div>
@@ -1464,6 +1644,32 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
     <div class="sess-title">在线时段 · 最新在前</div>
     <div id="modal-list"></div>
+  </div>
+</div>
+<div class="modal" id="hide-modal" onclick="if(event.target===this) closeHideModal()">
+  <div class="modal-box small">
+    <div class="modal-head">
+      <div><b id="hide-title">隐藏好友</b><div class="modal-sub">只影响面板显示，历史与采样数据仍保留</div></div>
+      <button class="iconbtn close" onclick="closeHideModal()" aria-label="关闭" title="关闭"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+    </div>
+    <label class="field-label" for="hide-mode">隐藏方式</label>
+    <select id="hide-mode" class="select">
+      <option value="until_online">临时删除（下次上线后自动恢复）</option>
+      <option value="1">1 天内不再显示</option>
+      <option value="3">3 天内不再显示</option>
+      <option value="7">7 天内不再显示</option>
+      <option value="30">30 天内不再显示</option>
+    </select>
+    <div class="dialog-actions"><button class="btn ghost" onclick="closeHideModal()">取消</button><button class="btn primary" onclick="confirmHide()">隐藏</button></div>
+  </div>
+</div>
+<div class="modal" id="hidden-modal" onclick="if(event.target===this) closeHiddenList()">
+  <div class="modal-box small">
+    <div class="modal-head">
+      <div><b>已隐藏的好友</b><div class="modal-sub">只影响面板显示，历史与采样数据仍保留</div></div>
+      <button class="iconbtn close" onclick="closeHiddenList()" aria-label="关闭" title="关闭"><svg class="ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+    </div>
+    <div class="hlist" id="hidden-list"></div>
   </div>
 </div>
 <script>
@@ -1629,7 +1835,61 @@ function openRecent(sec){
   document.getElementById('modal').classList.add('show');
 }
 function closeModal(){ document.getElementById('modal').classList.remove('show'); }
-document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeModal(); });
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape') { closeModal(); closeHideModal(); closeHiddenList(); } });
+let hideSec = null;
+function openHide(sec){
+  if (!lastState) return;
+  const u = (lastState.users || []).find(x => x.sec_uid === sec);
+  if (!u) return;
+  hideSec = sec;
+  document.getElementById('hide-title').textContent = '隐藏「' + (u.name || u.nickname || '') + '」';
+  document.getElementById('hide-mode').value = 'until_online';
+  document.getElementById('hide-modal').classList.add('show');
+}
+function closeHideModal(){
+  document.getElementById('hide-modal').classList.remove('show');
+  hideSec = null;
+}
+async function confirmHide(){
+  if (!hideSec) return;
+  const val = document.getElementById('hide-mode').value;
+  const payload = {sec_uid: hideSec};
+  if (val === 'until_online') payload.mode = 'until_online';
+  else { payload.mode = 'days'; payload.days = parseInt(val, 10); }
+  try {
+    const r = await fetch('/api/hide', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) { alert(j.error || ('隐藏失败 HTTP ' + r.status)); return; }
+    closeHideModal();
+    await tick();
+  } catch (e) { alert('隐藏失败：' + e); }
+}
+function hiddenDesc(h){
+  if (h.mode === 'until_online') return '下次上线后自动恢复';
+  const now = (lastState && lastState.now_ts) || Math.floor(Date.now() / 1000);
+  const left = Math.max(1, Math.ceil(((h.until || 0) - now) / 86400));
+  return (h.days || left) + ' 天内不显示 · 剩余 ' + left + ' 天';
+}
+function renderHiddenList(){
+  const el = document.getElementById('hidden-list');
+  const list = (lastState && lastState.hidden) || [];
+  if (!list.length) { el.innerHTML = '<div class="modal-empty">暂无隐藏的好友</div>'; return; }
+  el.innerHTML = list.map(h => `<div class="hrow"><div><span class="hname">${esc(h.name)}</span><span class="hdesc">${esc(hiddenDesc(h))}</span></div><button class="btn ghost sm" onclick="unhideUser('${esc(h.sec_uid)}')">恢复显示</button></div>`).join('');
+}
+function openHiddenList(){ renderHiddenList(); document.getElementById('hidden-modal').classList.add('show'); }
+function closeHiddenList(){ document.getElementById('hidden-modal').classList.remove('show'); }
+async function unhideUser(sec){
+  try {
+    const r = await fetch('/api/unhide', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({sec_uid: sec})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) { alert(j.error || ('恢复失败 HTTP ' + r.status)); return; }
+    await tick();
+    if (document.getElementById('hidden-modal').classList.contains('show')) {
+      renderHiddenList();
+      if (!((lastState && lastState.hidden) || []).length) closeHiddenList();
+    }
+  } catch (e) { alert('恢复失败：' + e); }
+}
 function renderRows(users){
   document.getElementById('rows').innerHTML = users.map(u => {
     const sec = esc(u.sec_uid || '');
@@ -1697,11 +1957,50 @@ async function tick(){
     document.getElementById('lastpoll').textContent = d.last_poll_text || '—';
     document.getElementById('err').textContent = d.error ? ('错误：' + d.error) : '';
     document.getElementById('sub').textContent = '自动刷新 · 更新于 ' + d.updated_at;
+    const hb = document.getElementById('hidden-bar');
+    if (d.hidden_count > 0) {
+      hb.hidden = false;
+      hb.innerHTML = `<span>已隐藏 ${d.hidden_count} 位好友</span><button class="linkbtn" onclick="openHiddenList()">管理</button>`;
+    } else {
+      hb.hidden = true;
+      hb.innerHTML = '';
+    }
+    if (document.getElementById('hidden-modal').classList.contains('show')) renderHiddenList();
     const editing = !!editingSec;
     if (!editing) renderRows(d.users || []);
     renderEvents(d.events || []);
   } catch (e) { document.getElementById('err').textContent = '看板服务未连接'; }
 }
+(function(){
+  const rowsEl = document.getElementById('rows');
+  let lpTimer = null, lpStart = null;
+  const cancelLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+  rowsEl.addEventListener('pointerdown', ev => {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (ev.target.closest('button,input,select,a,textarea')) return;
+    const tr = ev.target.closest('tr'); if (!tr) return;
+    const st = tr.querySelector('.starbtn'); if (!st) return;
+    lpStart = {x: ev.clientX, y: ev.clientY};
+    cancelLp();
+    lpTimer = setTimeout(() => { lpTimer = null; openHide(st.dataset.sec); }, 550);
+  });
+  rowsEl.addEventListener('pointermove', ev => {
+    if (!lpTimer || !lpStart) return;
+    if (Math.hypot(ev.clientX - lpStart.x, ev.clientY - lpStart.y) > 10) cancelLp();
+  });
+  rowsEl.addEventListener('pointerup', cancelLp);
+  rowsEl.addEventListener('pointercancel', cancelLp);
+  rowsEl.addEventListener('pointerleave', cancelLp);
+  window.addEventListener('pointerup', cancelLp);
+  window.addEventListener('pointercancel', cancelLp);
+  rowsEl.addEventListener('contextmenu', ev => {
+    if (ev.target.closest('button,input,select,a,textarea')) return;
+    const tr = ev.target.closest('tr'); if (!tr) return;
+    const st = tr.querySelector('.starbtn'); if (!st) return;
+    ev.preventDefault();
+    if (!document.getElementById('hide-modal').classList.contains('show')) openHide(st.dataset.sec);
+  });
+})();
 tick(); setInterval(tick, 15000);
 </script>
 </body></html>"""
@@ -1793,7 +2092,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        if path in ("/api/remark", "/api/star"):
+        if path in ("/api/remark", "/api/star", "/api/hide", "/api/unhide"):
             if not self._authorized():
                 self._send(401, '{"ok":false,"error":"unauthorized"}', "application/json; charset=utf-8")
                 return
@@ -1807,9 +2106,15 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/remark":
                 ok, msg = set_remark(data.get("sec_uid"), data.get("remark"))
                 key, val = "name", msg
-            else:
+            elif path == "/api/star":
                 ok, msg = set_star(data.get("sec_uid"), bool(data.get("starred")))
                 key, val = "starred", bool(data.get("starred"))
+            elif path == "/api/hide":
+                ok, msg = set_hidden(data.get("sec_uid"), data.get("mode"), data.get("days"))
+                key, val = "hidden", bool(ok)
+            else:
+                ok, msg = unhide_user(data.get("sec_uid"))
+                key, val = "hidden", False
             if ok:
                 body = json.dumps({"ok": True, key: val}, ensure_ascii=False)
                 self._send(200, body, "application/json; charset=utf-8")
@@ -1840,7 +2145,7 @@ LOGIN_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>抖音在线监控 · 登录</title>
+<title>输入密码</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -1856,7 +2161,6 @@ LOGIN_HTML = r"""<!doctype html>
   html,body{margin:0}
   body{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);color:var(--text);font:14px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
   .box{width:100%;max-width:340px;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:28px 28px 24px}
-  .box img{width:44px;height:44px;border-radius:11px;display:block;margin-bottom:16px}
   h1{font-size:18px;font-weight:600;margin:0;line-height:1.4}
   p{font-size:12px;color:var(--muted);margin:4px 0 20px}
   label{display:block;font-size:12px;color:var(--muted);margin-bottom:6px}
@@ -1871,11 +2175,10 @@ LOGIN_HTML = r"""<!doctype html>
 </head>
 <body>
 <form class="box" method="post" action="/login">
-  <img src="/icon-192.png" alt="">
-  <h1>抖音在线监控</h1>
-  <p>局域网访问需要密码</p>
+  <h1>输入密码</h1>
+  <p>查看在线状态面板</p>
   <label for="pw">访问密码</label>
-  <input id="pw" type="password" name="password" placeholder="输入密码" autofocus autocomplete="current-password">
+  <input id="pw" type="password" name="password" placeholder="密码" autofocus autocomplete="current-password">
   <button type="submit">进入看板</button>
   <div class="err">{{ERROR}}</div>
 </form>
@@ -2015,6 +2318,7 @@ def cmd_run(args):
                 cfg = load_config()          # 看板改了 config.json（备注/targets 等）下一轮直接生效
                 interval = max(30, int(cfg.get("interval_seconds", 60)))
                 users = poll_once(cfg, state, friends)
+                _changed, cfg = cleanup_hidden(state)
                 save_json(STATE_PATH, state)
                 save_json(DASHBOARD_PATH, build_dashboard(state, cfg))
                 online = [u["name"] for u in users.values() if u.get("online")]
