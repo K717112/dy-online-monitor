@@ -1297,12 +1297,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   .panel-head h2{font-size:14px;font-weight:500;margin:0;color:var(--text)}
   .hint{font-size:12px;color:var(--muted)}
   .table-wrap{overflow-x:auto}
-  table{width:100%;border-collapse:collapse;min-width:720px}
+  table{width:100%;border-collapse:collapse;min-width:640px}
   th{font-size:12px;font-weight:400;color:var(--muted);text-align:left;padding:10px 20px;border-bottom:1px solid var(--line);white-space:nowrap}
   td{padding:10px 20px;border-bottom:1px solid var(--line);vertical-align:middle}
   tbody tr:last-child td{border-bottom:0}
   tbody tr{transition:background-color .14s cubic-bezier(.22,1,.36,1)}
-  tbody tr:hover{background:rgba(232,237,246,.025)}
   tr.starred td:first-child{box-shadow:inset 2px 0 0 var(--amber)}
   .nmcell{max-width:260px}
   .person{display:flex;align-items:center;gap:4px;min-width:0}
@@ -1331,13 +1330,12 @@ DASHBOARD_HTML = r"""<!doctype html>
   .muted{color:var(--muted)}
   .r24-cell{padding:0}
   .r24{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:2px;width:100%;padding:10px 20px;border:0;background:transparent;text-align:left;cursor:pointer;line-height:1.45;transition:background-color .14s}
-  .r24:hover{background:rgba(232,237,246,.03)}
   .r24 .subline{display:inline-flex;align-items:center;gap:4px}
+  .r24-label{display:none}
   .chev{color:var(--muted);margin-left:2px}
   .events-pinned{padding:6px 4px 2px}
   .events-scroll{max-height:420px;overflow-y:auto;padding:6px 8px 8px;scrollbar-width:thin;scrollbar-color:#333a47 transparent}
   .ev{display:flex;align-items:baseline;gap:10px;padding:7px 12px;border-radius:6px;font-size:13px;line-height:1.55}
-  .ev:hover{background:rgba(232,237,246,.025)}
   .ev-type{display:inline-flex;align-items:center;gap:6px;flex:0 0 54px;color:var(--text-2);font-size:12px}
   .ev-type.on{color:var(--text-2)}
   .ev-type .dot{width:6px;height:6px}
@@ -1378,17 +1376,52 @@ DASHBOARD_HTML = r"""<!doctype html>
   .msess.ongoing .mt{color:var(--green)}
   .modal-empty{padding:12px 0;color:var(--muted);font-size:12px}
   :focus-visible{outline:2px solid rgba(232,237,246,.5);outline-offset:2px;border-radius:4px}
-  @media (max-width:720px){
+  @media (hover:hover){
+    tbody tr:hover{background:rgba(232,237,246,.025)}
+    .r24:hover{background:rgba(232,237,246,.03)}
+    .ev:hover{background:rgba(232,237,246,.025)}
+  }
+  @media (max-width:700px){
     .app{padding:16px 12px 32px}
     .top{flex-direction:column;gap:14px}
     .stats{gap:24px}
-    th,td{padding-left:14px;padding-right:14px}
     .panel-head{padding:12px 14px 10px}
-    .r24{padding:10px 14px}
-    .ev{flex-wrap:wrap;gap:2px 10px}
-    .ev-name{flex:0 0 auto;max-width:180px}
+    .table-wrap{overflow:visible}
+    table{display:block;min-width:0;width:100%}
+    thead{display:none}
+    tbody{display:block}
+    #rows tr{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:8px 12px;padding:12px 14px;border-bottom:1px solid var(--line)}
+    #rows tr:last-child{border-bottom:0}
+    #rows td{display:block;padding:0;border:0;min-width:0}
+    #rows td.nmcell{grid-column:1;max-width:none;align-self:center}
+    #rows td.status-cell{grid-column:2;align-self:center;justify-self:end}
+    #rows td.info-cell{grid-column:1;align-self:center}
+    #rows td.r24-cell{grid-column:2;justify-self:end;align-self:stretch;display:flex}
+    .nmtext{max-width:min(200px,calc(100vw - 190px))}
+    .iconbtn{width:32px;height:32px}
+    .rmedit{width:120px}
+    .r24{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;width:auto;padding:0;text-align:right;gap:2px;line-height:1.45}
+    .r24 .subline{justify-content:flex-end}
+    .r24-label{display:block;font-size:11px;color:var(--muted);line-height:1.4}
+    .info{align-items:flex-start}
+    .info .mainline,.info .subline{white-space:normal;text-align:left}
+    .status{padding-top:2px}
+    tr.starred td:first-child{box-shadow:none}
+    #rows tr.starred{box-shadow:inset 2px 0 0 var(--amber)}
+    .events-pinned{padding:6px 2px 2px}
+    .events-scroll{max-height:55vh;padding:6px 2px 8px}
+    .ev{flex-wrap:wrap;gap:2px 10px;padding:8px 10px}
+    .ev-type{flex:0 0 auto}
+    .ev-name{flex:0 0 auto;max-width:calc(100% - 70px)}
     .ev-time{flex-basis:100%;white-space:normal}
-    .ev-dur{flex-basis:auto}
+    .ev-dur{flex-basis:100%}
+    .ev.pinned{margin:4px 2px 6px}
+    .modal-box{padding:16px 16px 12px;max-height:86vh}
+    .modal-head b{font-size:14px}
+    .tl-bar{height:28px}
+    .sess-title{margin:12px 0 2px}
+    .msess{gap:8px}
+    .msess .mt{font-size:11px}
   }
 </style>
 </head>
@@ -1626,9 +1659,9 @@ function renderRows(users){
         <span class="nmtext" title="${esc(tip)}">${esc(display)}</span>
         <button class="iconbtn editbtn" data-sec="${sec}" data-remark="${esc(u.remark || '')}" onclick="startEdit(this)" title="编辑备注" aria-label="编辑备注">${ICON.pencil}</button>
       </div></td>
-      <td>${status}</td>
-      <td><div class="info">${info}</div></td>
-      <td class="r24-cell"><button class="r24" data-sec="${sec}" onclick="openRecent(this.dataset.sec)" title="查看近24小时在线明细">${recentTxt}</button></td>
+      <td class="status-cell">${status}</td>
+      <td class="info-cell"><div class="info">${info}</div></td>
+      <td class="r24-cell"><button class="r24" data-sec="${sec}" onclick="openRecent(this.dataset.sec)" title="查看近24小时在线明细"><span class="r24-label">近24小时</span>${recentTxt}</button></td>
     </tr>`;
   }).join('');
 }
