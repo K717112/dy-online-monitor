@@ -1335,7 +1335,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   .chev{color:var(--muted);margin-left:2px}
   .events-pinned{padding:6px 4px 2px}
   .events-scroll{max-height:420px;overflow-y:auto;padding:6px 8px 8px;scrollbar-width:thin;scrollbar-color:#333a47 transparent}
-  .ev{display:flex;align-items:baseline;gap:10px;padding:7px 12px;border-radius:6px;font-size:13px;line-height:1.55}
+  .ev{display:flex;align-items:center;gap:10px;padding:7px 12px;border-radius:6px;font-size:13px;line-height:1.55}
   .ev-type{display:inline-flex;align-items:center;gap:6px;flex:0 0 54px;color:var(--text-2);font-size:12px}
   .ev-type.on{color:var(--text-2)}
   .ev-type .dot{width:6px;height:6px}
@@ -1439,7 +1439,6 @@ DASHBOARD_HTML = r"""<!doctype html>
   </header>
   <div class="err" id="err"></div>
   <section class="panel">
-    <div class="panel-head"><h2>好友</h2><span class="hint">在线优先 · 特别关注置顶</span></div>
     <div class="table-wrap">
       <table>
         <thead><tr><th>好友</th><th>状态</th><th>在线情况</th><th>近24小时</th></tr></thead>
